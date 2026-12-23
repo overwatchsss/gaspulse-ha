@@ -14,11 +14,11 @@ Image A；任何一步失败都会继续跑旧固件。版本号通过 BTHome v2
 
 ## 当前版本与历史实测
 
-> 当前为 **0.10.3**（配套固件 1.8.0）：新增账户余额输入、今日/本月燃气消耗量与费用、设备计数减 0.01 m³ 按钮。HA domain、集成目录、服务、实体 ID 与 OTA 协议保持兼容。
+> 当前为 **0.10.4**（配套固件 1.8.0）：新增「累计燃气消耗量」实体（机械表手动设定值 + 设备原始计数器）。HA domain、集成目录、服务、实体 ID 与 OTA 协议保持兼容。
 
 | 项目 | 值 |
 |------|-----|
-| 集成版本 | **0.10.3** |
+| 集成版本 | **0.10.4** |
 | 固件版本 | **1.8.0** |
 | 一次升级耗时 | 免按键新增普通窗口等待；上传仍用协议 8 单次 CRC32，实际总耗时尚待实机记录 |
 | 供电实测 | CR2032 新电池，OTA 负载下 **3.04 V**，全程无下探 |
@@ -208,11 +208,12 @@ data:
 | `sensor.*_gas_total` | 机械表实际读数：人工查表后手动输入的值，保持不变直到下次输入 |
 | `sensor.*_gas_consumption_total` | 累计用气量（统计）：完全基于设备原始计数正增量累加 |
 | `sensor.*_gas_cost` | 燃气费用估算：按阶梯气价对累计用气量计算，单位元 |
+| `sensor.*_cumulative_gas_consumption` | 累计燃气消耗量：手动设定的机械表读数 + 当前设备原始计数器 |
 
 ### 手动输入机械表实际读数
 
 1. 在 `number.*_gas_target`（显示为 **机械表实际读数（手动输入）**）输入查表看到的完整机械表读数并提交；
-2. 集成更新 `sensor.*_gas_total`（机械表实际读数），同时记录诊断快照 `offset = 实际读数 - 当时 raw`；
+2. 集成更新 `sensor.*_gas_total`（机械表实际读数），同时记录诊断快照 `offset = 实际读数 - 当时 raw`。`sensor.*_cumulative_gas_consumption`（0.10.4「累计燃气消耗量」）= 该手动读数 + 当前设备原始计数器，随原始脉冲和递减同步变化，属性含 `manual_reading_m3`、`raw_counter_m3`；
 3. 之后设备原始计数增加 0.01 m³ 时，**机械表实际读数不再增加**，只有 `raw_gas_counter` 和 `gas_consumption_total` 变化；
 4. 不需要按 B、不进入 OTA，也不写设备 DataFlash。
 
@@ -354,6 +355,7 @@ data:
 | `number.<device>_gas_target` | 机械表实际读数（手动输入，只更新 HA 显示，无需按 B） |
 | `sensor.<device>_gas_total` | 机械表实际读数（保持手动输入值，不随设备计数增加） |
 | `sensor.<device>_gas_cost` | 燃气费用估算（按阶梯气价计算，单位元） |
+| `sensor.<device>_cumulative_gas_consumption` | 累计燃气消耗量 = 手动机械表读数 + 设备原始计数器 |
 | `sensor.<device>_current_threshold` | 当前采样阈值（P/N按键调整），固件 ≥1.4.9 实时广播 |
 | `number.<device>_pulse_threshold` | 采样阈值（提交后写入或持久等待下次 OTA；按 B 或最长等 3 天） |
 | `button.<device>_cancel_pending_writes` | 取消待写入阈值 |
@@ -477,6 +479,7 @@ python tools/publish_firmware.py --repo . --notes "改了什么" --push
 | 0.10.1 | 新增「清零累计用气量」按钮与 `ch592_ota.reset_consumption` 服务，只清空统计消耗并保留 `gas_total` 校准与后续累计 |
 | 0.10.2 | 修正语义：机械表实际读数仅手动输入、不随设备脉冲增加；累计用气量基于原始计数增量独立累计（无需先校准）；新增阶梯气量/气价选项与 `sensor.*_gas_cost` 费用估算 |
 | 0.10.3 | 配合固件 1.8.0：新增账户余额输入、今日/本月燃气消耗量与费用传感器、设备计数减 0.01 m³ 按钮与服务（`0x8C`），所有基于原始计数的实体同步减 0.01 |
+| 0.10.4 | 新增 `sensor.*_cumulative_gas_consumption`「累计燃气消耗量」= 手动机械表读数 + 设备原始计数器，随原始计数脉冲与递减同步变化 |
 
 固件侧：1.2.9 引入按页拆分的 PROGRAM；1.3.0 引入 `0x85` CRC32 校验与 OTA 模式
 电压上报；1.3.1 为电池实测版本；1.4.0 增加 `0x86` 燃气值写入；1.4.1 增加
