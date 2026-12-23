@@ -28,7 +28,9 @@ from .const import (
     SERVICE_ABORT,
     SERVICE_CANCEL_GAS,
     SERVICE_CANCEL_THRESHOLD,
+    SERVICE_CLEAR_COUNTER,
     SERVICE_FLASH,
+    SERVICE_SET_COUNTING,
     SERVICE_RELOAD_CODE,
     SERVICE_SET_GAS,
     SERVICE_SET_THRESHOLD,
@@ -67,6 +69,13 @@ THRESHOLD_SCHEMA = vol.Schema(
         vol.Required("value"): vol.All(
             vol.Coerce(int), vol.Range(min=THRESHOLD_MIN, max=THRESHOLD_MAX)
         ),
+    }
+)
+
+SET_COUNTING_SCHEMA = vol.Schema(
+    {
+        vol.Optional(CONF_ADDRESS): cv.string,
+        vol.Required("paused"): cv.boolean,
     }
 )
 
@@ -226,6 +235,29 @@ def _async_register_services(hass: HomeAssistant) -> None:
         SERVICE_CANCEL_THRESHOLD,
         async_handle_cancel_threshold,
         schema=ABORT_SCHEMA,
+    )
+    async def async_handle_clear_counter(call: ServiceCall) -> dict[str, object]:
+        coordinator = _get_coordinator(hass, call.data.get(CONF_ADDRESS))
+        return await coordinator.async_clear_counter()
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_CLEAR_COUNTER,
+        async_handle_clear_counter,
+        schema=ABORT_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+
+    async def async_handle_set_counting(call: ServiceCall) -> dict[str, object]:
+        coordinator = _get_coordinator(hass, call.data.get(CONF_ADDRESS))
+        return await coordinator.async_set_counting(bool(call.data["paused"]))
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_SET_COUNTING,
+        async_handle_set_counting,
+        schema=SET_COUNTING_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
     )
     hass.services.async_register(DOMAIN, SERVICE_RELOAD_CODE, async_handle_reload_code)
 

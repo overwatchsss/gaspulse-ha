@@ -72,6 +72,21 @@ class GasAccounting:
         self.reset_detected = False
         return True
 
+    def rebase_after_clear(self, raw: int = 0) -> None:
+        """Accept a device-side counter clear without changing totals.
+
+        The device counter restarts at zero (or at a small value if a pulse
+        slipped in before the first broadcast). Totals and consumption are
+        preserved; only the offset is recomputed so future deltas count on.
+        """
+        raw = _integer(raw, "raw", minimum=0, maximum=COUNTER_MAX)
+        if not self.calibrated:
+            return
+        self.offset = self.total - raw
+        self.last_raw = raw
+        self.wraps = 0
+        self.reset_detected = False
+
     def to_dict(self) -> dict[str, object]:
         return {
             "offset": self.offset,

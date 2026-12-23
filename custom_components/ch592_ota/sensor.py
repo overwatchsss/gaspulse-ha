@@ -131,6 +131,8 @@ class Ch592OtaStatusSensor(Ch592OtaEntity):
             "device_threshold": self.coordinator.data.get("threshold"),
             "threshold_pending": self.coordinator.data.get("threshold_pending"),
             "threshold_result": self.coordinator.data.get("threshold_result"),
+            "counting_paused": self.coordinator.data.get("counting_paused"),
+            "counter_result": self.coordinator.data.get("counter_result"),
         }
 
 

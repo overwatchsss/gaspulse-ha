@@ -26,18 +26,30 @@ from .ble_ota import (
     Ch592OtaClient,
     OtaError,
     OtaMtuError,
+    async_clear_counter,
+    async_normal_clear_counter,
+    async_normal_set_counting,
     async_request_ota,
+    async_set_counting,
     async_set_threshold,
 )
 from .bthome import has_bthome_data, parse_bthome_fields
 from .const import (
+    CMD_IAP_CLEAR_COUNTER,
+    CMD_IAP_SET_COUNTING,
     CONF_AUTO_INSTALL,
     CONF_FIRMWARE,
     CONF_VERSION,
+    COUNTING_ACTION_PAUSE,
+    COUNTING_ACTION_RUN,
+    COUNTING_ACTION_TOGGLE,
+    COUNTER_CONTROL_MIN_VERSION,
+    COUNTER_STATUS_PAUSED_FLAG,
     DEFAULT_AUTO_INSTALL,
     DEFAULT_FIRMWARE,
     DOMAIN,
     IMAGE_SIZE,
+    OTA_FEATURE_COUNTER_CONTROL,
     OTA_SERVICE_UUID,
     REBOOT_TIMEOUT,
     REMOTE_OTA_MIN_VERSION,
@@ -46,7 +58,7 @@ from .const import (
     THRESHOLD_MAX,
     THRESHOLD_MIN,
 )
-from .gas_accounting import GasAccounting
+from .gas_accounting import MAX_COUNTER_DELTA, GasAccounting
 from .firmware import (
     FirmwareCloudCoordinator,
     async_download_firmware,
@@ -138,6 +150,14 @@ class Ch592OtaCoordinator:
             hass, 1, f"{DOMAIN}.{getattr(entry, 'entry_id', self.address)}.threshold"
         )
         self._threshold_request_generation = 0
+        # Device counter clear / counting pause (firmware >= 1.7.0).
+        self.data["counting_paused"] = None
+        self.data["counter_result"] = None
+        self._counter_clear_pending = False
+        self._counter_store = Store(
+            hass, 1, f"{DOMAIN}.{getattr(entry, 'entry_id', self.address)}.counter"
+        )
+        self._counter_store_task: asyncio.Task | None = None
 
     # ------------------------------------------------------------- lifecycle
 
@@ -152,6 +172,7 @@ class Ch592OtaCoordinator:
             self.gas = GasAccounting()
         self._sync_gas_data()
         await self._async_load_threshold_state()
+        await self._async_load_counter_state()
         self._unregister_bt = async_register_callback(
             self.hass,
             self._async_bt_callback,
@@ -165,6 +186,10 @@ class Ch592OtaCoordinator:
             self._gas_store_task.cancel()
             await asyncio.gather(self._gas_store_task, return_exceptions=True)
         self._gas_store_task = None
+        if self._counter_store_task is not None and not self._counter_store_task.done():
+            self._counter_store_task.cancel()
+            await asyncio.gather(self._counter_store_task, return_exceptions=True)
+        self._counter_store_task = None
         if self.gas.calibrated:
             await self._gas_store.async_save(self.gas.to_dict())
         if self._unregister_bt is not None:
@@ -172,6 +197,7 @@ class Ch592OtaCoordinator:
             self._unregister_bt = None
         await self.async_abort(quiet=True)
         await self._async_save_threshold_state()
+        await self._async_save_counter_state()
 
     # -------------------------------------------------------------- listeners
 
@@ -328,6 +354,19 @@ class Ch592OtaCoordinator:
         return len(parts) == 3 and parts >= REMOTE_OTA_MIN_VERSION
 
     @staticmethod
+    def counter_control_supported(version: object) -> bool:
+        """Gate normal-mode counter control to firmware >= 1.7.0."""
+        if version is None:
+            return False
+        try:
+            parts = tuple(
+                int(part) for part in str(version).strip().lstrip("vV").split(".")
+            )
+        except (TypeError, ValueError):
+            return False
+        return len(parts) == 3 and parts >= COUNTER_CONTROL_MIN_VERSION
+
+    @staticmethod
     def _validate_remote_metadata(image: bytes, meta: dict[str, object]) -> None:
         for field in ("size", "crc32", "sha256"):
             if meta.get(field) is None:
@@ -366,6 +405,21 @@ class Ch592OtaCoordinator:
 
     def _update_raw_gas(self, raw: int) -> None:
         self.data["gas_value"] = raw
+        if self._counter_clear_pending:
+            last = self.gas.last_raw
+            reset_like = raw == 0 or (
+                last is not None and last > raw and last - raw > MAX_COUNTER_DELTA
+            )
+            if reset_like:
+                # Adopt the device-cleared baseline without touching totals or
+                # consumption; stale old advertisements equal to last_raw are
+                # ignored until the new baseline arrives.
+                self.gas.rebase_after_clear(raw)
+                self._counter_clear_pending = False
+                self._sync_gas_data()
+                self._schedule_gas_store()
+                self._schedule_counter_store()
+                return
         self.gas.accept_raw(raw)
         self._sync_gas_data()
         self._schedule_gas_store()
@@ -624,6 +678,129 @@ class Ch592OtaCoordinator:
             _LOGGER.exception("自动写入配置失败")
         finally:
             self._gas_task = None
+
+
+    # --------------------------------------------------------- counter control
+
+    async def _async_load_counter_state(self) -> None:
+        """Restore the last known counting-pause state after a restart."""
+        try:
+            stored = await self._counter_store.async_load()
+            if not stored:
+                return
+            if not isinstance(stored, dict):
+                raise ValueError("counter state must be a dict")
+            paused = stored.get("paused")
+            if paused is not None and not isinstance(paused, bool):
+                raise ValueError("paused must be a bool or None")
+            pending = stored.get("clear_pending", False)
+            if not isinstance(pending, bool):
+                raise ValueError("clear_pending must be a bool")
+            self.data["counting_paused"] = paused
+            self._counter_clear_pending = pending
+        except (TypeError, ValueError) as err:
+            _LOGGER.warning("计数器控制状态无效，已清除: %s", err)
+            self.data["counting_paused"] = None
+            self._counter_clear_pending = False
+
+    async def _async_save_counter_state(self) -> None:
+        await self._counter_store.async_save(
+            {
+                "paused": self.data.get("counting_paused"),
+                "clear_pending": bool(self._counter_clear_pending),
+            }
+        )
+
+    async def _async_save_counter_task(self) -> None:
+        try:
+            await self._async_save_counter_state()
+        finally:
+            self._counter_store_task = None
+
+    def _schedule_counter_store(self) -> None:
+        if self._stopped:
+            return
+        if self._counter_store_task is None or self._counter_store_task.done():
+            self._counter_store_task = self.hass.async_create_task(
+                self._async_save_counter_task()
+            )
+
+    @_track_config_operation
+    async def _async_counter_command(self, cmd: int, action: int = 0) -> int:
+        """Send clear/set-counting over OTA GATT or the normal window."""
+        self._assert_operation_available()
+        used_ota = bool(self.data.get("ota_mode"))
+        if not used_ota:
+            version = self.data.get("firmware_version")
+            if version is None:
+                raise HomeAssistantError("尚未收到设备普通广播，请等待设备广播后再操作")
+            if not self.counter_control_supported(version):
+                raise HomeAssistantError(
+                    "当前固件不支持计数器控制，需要 1.7.0 及以上，请先升级固件"
+                )
+        try:
+            async with self._ble_lock:
+                if self._stopped:
+                    raise HomeAssistantError("设备配置已卸载")
+                if used_ota:
+                    if cmd == CMD_IAP_CLEAR_COUNTER:
+                        flags = await async_clear_counter(self.hass, self.address)
+                    else:
+                        flags = await async_set_counting(
+                            self.hass, self.address, action
+                        )
+                else:
+                    if cmd == CMD_IAP_CLEAR_COUNTER:
+                        flags = await async_normal_clear_counter(
+                            self.hass, self.address
+                        )
+                    else:
+                        flags = await async_normal_set_counting(
+                            self.hass, self.address, action
+                        )
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001 - surface every failure
+            self.data["counter_result"] = f"失败: {err}"
+            self._notify()
+            raise HomeAssistantError(f"控制设备计数器失败: {err}") from err
+        return int(flags)
+
+    async def _async_apply_counting_flags(self, flags: int) -> bool:
+        paused = bool(flags & COUNTER_STATUS_PAUSED_FLAG)
+        self.data["counting_paused"] = paused
+        self.data["counter_result"] = "已暂停计数" if paused else "已恢复计数"
+        await self._async_save_counter_state()
+        self._notify()
+        return paused
+
+    async def async_clear_counter(self) -> dict[str, object]:
+        """Clear the device raw counter to zero (does not change HA totals)."""
+        flags = await self._async_counter_command(CMD_IAP_CLEAR_COUNTER)
+        self.data["counting_paused"] = bool(flags & COUNTER_STATUS_PAUSED_FLAG)
+        self.data["counter_result"] = "已清零设备计数器"
+        self._counter_clear_pending = True
+        await self._async_save_counter_state()
+        self._notify()
+        return {
+            "result": "cleared",
+            "counting_paused": self.data["counting_paused"],
+        }
+
+    async def async_set_counting(self, paused: bool) -> dict[str, object]:
+        """Pause (True) or resume (False) device pulse counting."""
+        action = COUNTING_ACTION_PAUSE if paused else COUNTING_ACTION_RUN
+        flags = await self._async_counter_command(CMD_IAP_SET_COUNTING, action)
+        actual = await self._async_apply_counting_flags(flags)
+        return {"result": "paused" if actual else "running", "counting_paused": actual}
+
+    async def async_toggle_counting(self) -> dict[str, object]:
+        """Toggle counting pause on the device; returns the resulting state."""
+        flags = await self._async_counter_command(
+            CMD_IAP_SET_COUNTING, COUNTING_ACTION_TOGGLE
+        )
+        actual = await self._async_apply_counting_flags(flags)
+        return {"result": "paused" if actual else "running", "counting_paused": actual}
 
     # ------------------------------------------------------- auto update
 
@@ -932,6 +1109,11 @@ class Ch592OtaCoordinator:
             self.data["features"] = int(info["features"])
         if info.get("threshold") is not None:
             self.data["threshold"] = info["threshold"]
+        if (
+            info.get("counting_paused") is not None
+            and int(info.get("features") or 0) & OTA_FEATURE_COUNTER_CONTROL
+        ):
+            self.data["counting_paused"] = bool(info["counting_paused"])
         for key in ("chunk", "verify_chunk", "mtu"):
             if info.get(key) is not None:
                 self.data[key] = info[key]

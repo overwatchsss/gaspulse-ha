@@ -32,10 +32,15 @@ from homeassistant.components.bluetooth import (
 from homeassistant.core import HomeAssistant
 
 from .const import (
+    COUNTING_ACTION_PAUSE,
+    COUNTING_ACTION_RUN,
+    COUNTING_ACTION_TOGGLE,
+    CMD_IAP_CLEAR_COUNTER,
     CMD_IAP_END,
     CMD_IAP_ERASE,
     CMD_IAP_INFO,
     CMD_IAP_PROM,
+    CMD_IAP_SET_COUNTING,
     CMD_IAP_VERIFY,
     DEFAULT_CHUNK,
     ERASE_TIMEOUT,
@@ -49,6 +54,7 @@ from .const import (
     MIN_CHUNK,
     OTA_CHAR_UUID,
     OTA_CHUNK_MAX,
+    OTA_FEATURE_COUNTER_CONTROL,
     OTA_FEATURE_CRC32,
     OTA_FEATURE_PAGE_SPLIT,
     OTA_IMAGE_MAGIC,
@@ -89,6 +95,35 @@ def _le16(value: int) -> bytes:
 
 def _le32(data: bytes) -> int:
     return int.from_bytes(data, "little")
+
+
+COUNTER_UNSUPPORTED_MESSAGE = (
+    "设备固件不支持计数器控制（需要 1.7.0 及以上），请先升级固件"
+)
+_COUNTING_ACTIONS = (
+    COUNTING_ACTION_RUN,
+    COUNTING_ACTION_PAUSE,
+    COUNTING_ACTION_TOGGLE,
+)
+
+
+def counter_frame(cmd: int, arg: int = 0) -> bytes:
+    """Six-byte guarded frame: [cmd, 0, arg_lo, arg_hi, 0xA5, 0x5A]."""
+    return (
+        bytes((cmd, 0, arg & 0xFF, (arg >> 8) & 0xFF))
+        + CONFIG_MAGIC.to_bytes(2, "little")
+    )
+
+
+def _parse_counter_response(response: bytes | None) -> int:
+    """Validate the 2-byte [status, flags] reply and return the flags byte."""
+    if not response:
+        raise OtaError("设备没有响应，命令结果未知")
+    if response[0] == OTA_STATUS_UNKNOWN_CMD:
+        raise OtaError(COUNTER_UNSUPPORTED_MESSAGE)
+    if response[0] != OTA_STATUS_OK:
+        raise OtaError(f"设备返回错误状态 0x{response[0]:02X}")
+    return int(response[1]) if len(response) > 1 else 0
 
 
 def _find_ota_char(client: BleakClient):
@@ -480,13 +515,14 @@ class Ch592OtaClient:
         response = await self._read_response(STATUS_TIMEOUT)
         if len(response) < 9:
             raise OtaError(f"设备信息响应异常: {response.hex()}")
+        feature_bits = response[9] if len(response) >= 10 else 0
         info = {
             "image_flag": response[0],
             "image_size": _le32(response[1:5]),
             "block_size": int.from_bytes(response[5:7], "little"),
             "chip_id": int.from_bytes(response[7:9], "little"),
             # Firmware >= 1.2.9 reports capabilities; older ones send zeros.
-            "features": response[9] if len(response) >= 10 else 0,
+            "features": feature_bits,
             "protocol": response[10] if len(response) >= 11 else 1,
             # Firmware >= 1.3.0 reports the supply voltage measured in OTA mode.
             "vdd": (
@@ -498,6 +534,13 @@ class Ch592OtaClient:
             "threshold": (
                 int.from_bytes(response[13:15], "little")
                 if len(response) >= 15
+                else None
+            ),
+            # Firmware >= 1.7.0 reports counting flags in byte 15 (bit0=paused).
+            "counting_paused": (
+                bool(response[15] & 0x01)
+                if len(response) >= 16
+                and feature_bits & OTA_FEATURE_COUNTER_CONTROL
                 else None
             ),
         }
@@ -747,15 +790,17 @@ async def _async_connect_normal(
         await asyncio.sleep(min(1.0, max(0.0, deadline - loop.time())))
 
 
-async def async_request_ota(
+async def _async_normal_exchange(
     hass: HomeAssistant,
     address: str,
-    timeout: float = REMOTE_OTA_CONNECT_TIMEOUT,
-) -> None:
-    """Ask remote-capable normal firmware to reboot into its existing OTA mode.
+    frame: bytes,
+    timeout: float,
+    error_prefix: str,
+) -> bytes | None:
+    """Connect during a normal broadcast window, write one frame, read reply.
 
-    A transport failure after the write is deliberately not a failure by itself:
-    the coordinator still requires a fresh OTA advertisement before uploading.
+    Returns None when the write or the reply timed out (the caller decides
+    whether that is an error). The link is always closed before returning.
     """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + min(max(0.0, timeout), REMOTE_OTA_CONNECT_TIMEOUT)
@@ -772,27 +817,96 @@ async def async_request_ota(
         char = _find_ota_char(client)
         try:
             await asyncio.wait_for(
-                client.write_gatt_char(char, REMOTE_OTA_FRAME, response=True),
+                client.write_gatt_char(char, frame, response=True),
                 timeout=min(5.0, max(0.0, deadline - loop.time())),
             )
         except TimeoutError:
-            return
+            return None
         try:
             status = await asyncio.wait_for(
                 client.read_gatt_char(char),
                 timeout=min(5.0, max(0.0, deadline - loop.time())),
             )
         except (TimeoutError, BleakError, EOFError, OSError):
-            return
-        if bytes(status) != b"\x00\x00":
-            raise OtaError(f"设备拒绝进入 OTA: {bytes(status).hex()}")
+            return None
+        return bytes(status)
     except OtaError:
         raise
     except (BleakError, EOFError, OSError) as err:
-        raise OtaError(f"普通模式唤醒连接失败: {err}") from err
+        raise OtaError(f"{error_prefix}: {err}") from err
     finally:
         if client is not None:
             await _disconnect_normal_client(client, deadline)
+
+
+async def async_request_ota(
+    hass: HomeAssistant,
+    address: str,
+    timeout: float = REMOTE_OTA_CONNECT_TIMEOUT,
+) -> None:
+    """Ask remote-capable normal firmware to reboot into its existing OTA mode.
+
+    A transport failure after the write is deliberately not a failure by itself:
+    the coordinator still requires a fresh OTA advertisement before uploading.
+    """
+    status = await _async_normal_exchange(
+        hass,
+        address,
+        REMOTE_OTA_FRAME,
+        timeout,
+        error_prefix="普通模式唤醒连接失败",
+    )
+    if status is not None and status != b"\x00\x00":
+        raise OtaError(f"设备拒绝进入 OTA: {status.hex()}")
+
+
+async def async_normal_clear_counter(
+    hass: HomeAssistant,
+    address: str,
+    timeout: float = REMOTE_OTA_CONNECT_TIMEOUT,
+) -> int:
+    """Clear the device raw counter over the normal-mode window (fw >= 1.7.0).
+
+    Returns the counting flags byte (bit0 = counting paused).
+    """
+    return await _async_normal_counter_command(
+        hass,
+        address,
+        counter_frame(CMD_IAP_CLEAR_COUNTER, 0),
+        timeout,
+    )
+
+
+async def async_normal_set_counting(
+    hass: HomeAssistant,
+    address: str,
+    action: int,
+    timeout: float = REMOTE_OTA_CONNECT_TIMEOUT,
+) -> int:
+    """Pause/resume/toggle counting over the normal-mode window (fw >= 1.7.0).
+
+    ``action`` is 0 run, 1 pause or 2 toggle. Returns the counting flags byte.
+    """
+    if action not in _COUNTING_ACTIONS:
+        raise OtaError(f"无效的计数动作: {action}")
+    return await _async_normal_counter_command(
+        hass,
+        address,
+        counter_frame(CMD_IAP_SET_COUNTING, action),
+        timeout,
+    )
+
+
+async def _async_normal_counter_command(
+    hass: HomeAssistant,
+    address: str,
+    frame: bytes,
+    timeout: float,
+) -> int:
+    response = await _async_normal_exchange(
+        hass, address, frame, timeout, error_prefix="普通模式连接失败"
+    )
+    return _parse_counter_response(response)
 
 
 async def async_set_gas(
@@ -853,17 +967,56 @@ async def async_set_threshold(
     return int(value)
 
 
+async def async_clear_counter(
+    hass: HomeAssistant,
+    address: str,
+    fresh_services: bool = False,
+) -> int:
+    """Clear the device raw counter over the OTA-mode GATT channel."""
+    response = await _async_write_config(
+        hass,
+        address,
+        counter_frame(CMD_IAP_CLEAR_COUNTER, 0),
+        COUNTER_UNSUPPORTED_MESSAGE,
+        fresh_services=fresh_services,
+    )
+    return int(response[1]) if len(response) > 1 else 0
+
+
+async def async_set_counting(
+    hass: HomeAssistant,
+    address: str,
+    action: int,
+    fresh_services: bool = False,
+) -> int:
+    """Pause/resume/toggle counting over the OTA-mode GATT channel.
+
+    ``action`` is 0 run, 1 pause or 2 toggle. Returns the counting flags byte.
+    """
+    if action not in _COUNTING_ACTIONS:
+        raise OtaError(f"无效的计数动作: {action}")
+    response = await _async_write_config(
+        hass,
+        address,
+        counter_frame(CMD_IAP_SET_COUNTING, action),
+        COUNTER_UNSUPPORTED_MESSAGE,
+        fresh_services=fresh_services,
+    )
+    return int(response[1]) if len(response) > 1 else 0
+
+
 async def _async_write_config(
     hass: HomeAssistant,
     address: str,
     payload: bytes,
     unsupported_message: str,
     fresh_services: bool = False,
-) -> None:
+) -> bytes:
     """Send a config command and check the 2-byte status.
 
-    Shared by the gas-value (0x86) and threshold (0x87) writes so both use the
-    same connection retry and error reporting.
+    Shared by the threshold (0x87) and counter-control (0x89/0x8A) writes so
+    all use the same connection retry and error reporting. Returns the
+    response bytes after the status byte has been validated.
     """
     device = async_ble_device_from_address(hass, address, connectable=True)
     if device is None:
@@ -912,6 +1065,7 @@ async def _async_write_config(
             raise OtaError(unsupported_message)
         if data[0] != OTA_STATUS_OK:
             raise OtaError(f"设备返回错误状态 0x{data[0]:02X}")
+        return bytes(data)
     finally:
         if client is not None and client.is_connected:
             try:

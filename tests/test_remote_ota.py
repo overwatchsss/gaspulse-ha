@@ -825,5 +825,139 @@ class RemoteOtaBleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(timeouts, [30.0, 30.0])
 
 
+class CounterControlBleTests(unittest.IsolatedAsyncioTestCase):
+    def test_counter_frames_are_guarded_six_byte_commands(self):
+        self.assertEqual(
+            ble_ota.counter_frame(const.CMD_IAP_CLEAR_COUNTER),
+            bytes.fromhex("89000000A55A"),
+        )
+        self.assertEqual(
+            ble_ota.counter_frame(
+                const.CMD_IAP_SET_COUNTING, const.COUNTING_ACTION_PAUSE
+            ),
+            bytes.fromhex("8A000100A55A"),
+        )
+        self.assertEqual(
+            ble_ota.counter_frame(
+                const.CMD_IAP_SET_COUNTING, const.COUNTING_ACTION_TOGGLE
+            ),
+            bytes.fromhex("8A000200A55A"),
+        )
+
+    async def test_normal_clear_sends_frame_and_returns_flags(self):
+        fake = FakeClient(status=b"\x00\x01")
+
+        async def connect(*args, **kwargs):
+            return fake
+
+        with (
+            patch.object(ble_ota, "async_ble_device_from_address", return_value=object()),
+            patch.object(ble_ota, "establish_connection", connect),
+            patch.object(ble_ota, "BleakClient", return_value=fake),
+        ):
+            flags = await ble_ota.async_normal_clear_counter(
+                object(), "AA:BB:CC:DD:EE:FF"
+            )
+
+        self.assertEqual(flags, 1)
+        self.assertEqual(
+            fake.writes, [(fake.char, bytes.fromhex("89000000A55A"), True)]
+        )
+        self.assertTrue(fake.disconnected)
+
+    async def test_normal_set_counting_sends_toggle_and_returns_flags(self):
+        fake = FakeClient(status=b"\x00\x00")
+
+        async def connect(*args, **kwargs):
+            return fake
+
+        with (
+            patch.object(ble_ota, "async_ble_device_from_address", return_value=object()),
+            patch.object(ble_ota, "establish_connection", connect),
+            patch.object(ble_ota, "BleakClient", return_value=fake),
+        ):
+            flags = await ble_ota.async_normal_set_counting(
+                object(), "AA:BB:CC:DD:EE:FF", const.COUNTING_ACTION_TOGGLE
+            )
+
+        self.assertEqual(flags, 0)
+        self.assertEqual(
+            fake.writes, [(fake.char, bytes.fromhex("8A000200A55A"), True)]
+        )
+        self.assertTrue(fake.disconnected)
+
+    async def test_normal_counter_command_rejects_unknown_firmware(self):
+        fake = FakeClient(status=b"\xFE\x00")
+
+        async def connect(*args, **kwargs):
+            return fake
+
+        with (
+            patch.object(ble_ota, "async_ble_device_from_address", return_value=object()),
+            patch.object(ble_ota, "establish_connection", connect),
+            patch.object(ble_ota, "BleakClient", return_value=fake),
+        ):
+            with self.assertRaisesRegex(ble_ota.OtaError, "1.7.0"):
+                await ble_ota.async_normal_clear_counter(
+                    object(), "AA:BB:CC:DD:EE:FF"
+                )
+        self.assertTrue(fake.disconnected)
+
+    async def test_normal_counter_command_requires_response(self):
+        fake = FakeClient(status=b"")
+
+        async def connect(*args, **kwargs):
+            return fake
+
+        with (
+            patch.object(ble_ota, "async_ble_device_from_address", return_value=object()),
+            patch.object(ble_ota, "establish_connection", connect),
+            patch.object(ble_ota, "BleakClient", return_value=fake),
+        ):
+            with self.assertRaisesRegex(ble_ota.OtaError, "没有响应"):
+                await ble_ota.async_normal_set_counting(
+                    object(), "AA:BB:CC:DD:EE:FF", const.COUNTING_ACTION_PAUSE
+                )
+        self.assertTrue(fake.disconnected)
+
+    async def test_ota_channel_clear_counter_writes_frame_and_reads_flags(self):
+        fake = FakeClient(status=b"\x00\x01")
+
+        async def connect(client_class, *args, **kwargs):
+            return fake
+
+        with (
+            patch.object(ble_ota, "async_ble_device_from_address", return_value=object()),
+            patch.object(ble_ota, "establish_connection", connect),
+        ):
+            flags = await ble_ota.async_clear_counter(
+                object(), "AA:BB:CC:DD:EE:FF"
+            )
+
+        self.assertEqual(flags, 1)
+        self.assertEqual(fake.writes[0][1], bytes.fromhex("89000000A55A"))
+
+    async def test_ota_channel_set_counting_rejects_unknown_firmware(self):
+        fake = FakeClient(status=b"\xFE\x00")
+
+        async def connect(client_class, *args, **kwargs):
+            return fake
+
+        with (
+            patch.object(ble_ota, "async_ble_device_from_address", return_value=object()),
+            patch.object(ble_ota, "establish_connection", connect),
+        ):
+            with self.assertRaisesRegex(ble_ota.OtaError, "1.7.0"):
+                await ble_ota.async_set_counting(
+                    object(), "AA:BB:CC:DD:EE:FF", const.COUNTING_ACTION_PAUSE
+                )
+
+    async def test_ota_channel_rejects_invalid_counting_action(self):
+        with self.assertRaisesRegex(ble_ota.OtaError, "无效"):
+            await ble_ota.async_set_counting(
+                object(), "AA:BB:CC:DD:EE:FF", 9
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

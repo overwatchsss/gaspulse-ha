@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.10.0
+
+- 配合固件 1.7.0：新增 `0x89 CLEAR_COUNTER`、`0x8A SET_COUNTING`、`0x8B GET_STATUS` 协议支持；普通模式通过 `_async_normal_exchange` 在下一个普通广播窗口写固定 6 字节帧并读取 `[status, flags]`，OTA 模式下复用现有配置写入通道。
+- 新增按钮实体「清零设备计数器」「暂停/恢复计数」、二进制传感器「计数暂停」，以及服务 `ch592_ota.clear_counter`、`ch592_ota.set_counting`。
+- 计数器清零后 HA 燃气总量与统计消耗不变：收到清零后的新原始值时 `GasAccounting.rebase_after_clear` 重建 offset；旧重复广播不会误触发。清零基线与暂停状态持久化在集成 Store，重启后恢复。
+- `sensor.*_ota_status` 增加 `counting_paused` / `counter_result` 属性；OTA `INFO` 解析 byte15 暂停标志（需要能力位 0x10）。
+- 旧固件（<1.7.0）在非 OTA 模式下直接拒绝并提示升级；固件版本未知时提示等待普通广播。
+- 新增 18 项测试（BLE 帧/正常窗口/OTA 通道、协调器清零/暂停/持久化/防跳变、实体标签）；完整测试 120 项通过。
+
 ## 0.9.2
 
 - 修复：固件清单的 `size` 字段为非数字值时，下载流程现在以明确的 `HomeAssistantError` 在发出任何下载请求前失败，不再让裸 `ValueError` 穿出候选循环；fail-closed 行为不变，任何情况下都不会接受未通过 size/CRC32/SHA-256 校验的固件。

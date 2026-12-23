@@ -37,6 +37,8 @@ async def async_setup_entry(
             Ch592FirmwareCheckButton(coordinator),
             Ch592OtaAbortButton(coordinator),
             Ch592CancelPendingButton(coordinator),
+            Ch592ClearCounterButton(coordinator),
+            Ch592ToggleCountingButton(coordinator),
         ]
     )
 
@@ -142,3 +144,77 @@ class Ch592CancelPendingButton(ButtonEntity):
     async def async_press(self) -> None:
         self.coordinator.cancel_gas()
         await self.coordinator.async_cancel_threshold()
+
+
+class Ch592ClearCounterButton(ButtonEntity):
+    """Clear the device's built-in raw counter to zero."""
+
+    _attr_has_entity_name = True
+    _attr_name = "清零设备计数器"
+    _attr_icon = "mdi:counter"
+    _attr_should_poll = False
+
+    def __init__(self, coordinator: Ch592OtaCoordinator) -> None:
+        self.coordinator = coordinator
+        self._address = coordinator.address
+        self._attr_unique_id = f"{self._address}_clear_counter"
+
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(
+            self.coordinator.async_add_listener(self.async_write_ha_state)
+        )
+
+    @property
+    def device_info(self):
+        return build_device_info(self.coordinator)
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def extra_state_attributes(self) -> dict[str, object]:
+        return {
+            "counting_paused": self.coordinator.data.get("counting_paused"),
+            "last_result": self.coordinator.data.get("counter_result"),
+        }
+
+    async def async_press(self) -> None:
+        await self.coordinator.async_clear_counter()
+
+
+class Ch592ToggleCountingButton(ButtonEntity):
+    """Pause or resume the device pulse counting (one click toggles)."""
+
+    _attr_has_entity_name = True
+    _attr_name = "暂停/恢复计数"
+    _attr_icon = "mdi:pause-circle-outline"
+    _attr_should_poll = False
+
+    def __init__(self, coordinator: Ch592OtaCoordinator) -> None:
+        self.coordinator = coordinator
+        self._address = coordinator.address
+        self._attr_unique_id = f"{self._address}_toggle_counting"
+
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(
+            self.coordinator.async_add_listener(self.async_write_ha_state)
+        )
+
+    @property
+    def device_info(self):
+        return build_device_info(self.coordinator)
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def extra_state_attributes(self) -> dict[str, object]:
+        return {
+            "counting_paused": self.coordinator.data.get("counting_paused"),
+            "last_result": self.coordinator.data.get("counter_result"),
+        }
+
+    async def async_press(self) -> None:
+        await self.coordinator.async_toggle_counting()

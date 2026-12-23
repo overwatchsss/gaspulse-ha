@@ -187,6 +187,11 @@ async def _unexpected_remote_wake(*args, **kwargs):
     raise AssertionError("remote wake was not expected in this test")
 
 
+async def _tracked_counter_command(*args, **kwargs):
+    await _tracked_config_write(*args, **kwargs)
+    return 0
+
+
 _ble_module = _module(
     f"{PACKAGE}.ble_ota",
     Ch592OtaClient=Ch592OtaClient,
@@ -195,6 +200,10 @@ _ble_module = _module(
     async_request_ota=_unexpected_remote_wake,
     async_set_gas=_tracked_config_write,
     async_set_threshold=_tracked_config_write,
+    async_clear_counter=_tracked_counter_command,
+    async_set_counting=_tracked_counter_command,
+    async_normal_clear_counter=_tracked_counter_command,
+    async_normal_set_counting=_tracked_counter_command,
 )
 _module(
     f"{PACKAGE}.bthome",
@@ -474,6 +483,9 @@ class CoordinatorReliabilityTests(unittest.IsolatedAsyncioTestCase):
             (button.Ch592FirmwareCheckButton, "检查固件更新"),
             (button.Ch592OtaAbortButton, "取消升级"),
             (button.Ch592CancelPendingButton, "取消待写入"),
+            (button.Ch592ClearCounterButton, "清零设备计数器"),
+            (button.Ch592ToggleCountingButton, "暂停/恢复计数"),
+            (binary.Ch592CountingPausedSensor, "计数暂停"),
             (number.Ch592GasTargetNumber, "机械表实际读数（输入后自动校准）"),
             (number.Ch592ThresholdNumber, "采样阈值（等待OTA写入）"),
         ]
@@ -528,7 +540,7 @@ class CoordinatorReliabilityTests(unittest.IsolatedAsyncioTestCase):
         await module.async_setup_entry(self.hass, self.entry, added.extend)
 
         self.assertEqual(set(_entity_registry.removed), {gas_id, threshold_id})
-        self.assertEqual(len(added), 3)
+        self.assertEqual(len(added), 5)
         self.assertFalse(
             any(
                 entity._attr_unique_id.endswith(("_write_gas", "_write_threshold"))
@@ -1225,6 +1237,260 @@ class CoordinatorReliabilityTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
         self.assertFalse(Ch592OtaCoordinator._is_ota_advertisement(info))
+
+
+class CounterControlTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.hass = FakeHass()
+        self.entry = types.SimpleNamespace(
+            data={"address": "AA:BB:CC:DD:EE:FF"}, options={}, entry_id="test-entry"
+        )
+        self.coordinator = Ch592OtaCoordinator(self.hass, self.entry)
+        FakeStore.saved.clear()
+        _entity_registry.hidden.clear()
+        _entity_registry.legacy.clear()
+        _entity_registry.removed.clear()
+        self.coordinator.data["firmware_version"] = "1.7.0"
+
+    async def test_clear_counter_normal_window_arms_rebase_and_persists(self):
+        calls = []
+
+        async def normal_clear(hass, address):
+            calls.append((hass, address))
+            return 0x00
+
+        with patch.object(
+            coordinator_module, "async_normal_clear_counter", normal_clear
+        ):
+            result = await self.coordinator.async_clear_counter()
+
+        self.assertEqual(calls, [(self.hass, self.coordinator.address)])
+        self.assertEqual(result, {"result": "cleared", "counting_paused": False})
+        self.assertEqual(self.coordinator.data["counter_result"], "已清零设备计数器")
+        self.assertTrue(self.coordinator._counter_clear_pending)
+
+        restored = Ch592OtaCoordinator(self.hass, self.entry)
+        await restored.async_start()
+        self.assertTrue(restored._counter_clear_pending)
+        await restored.async_stop()
+
+    async def test_clear_rebases_raw_counter_without_changing_totals(self):
+        self.coordinator.data["gas_value"] = 1000
+        await self.coordinator.async_calibrate_gas(5000)
+        self.coordinator._update_raw_gas(1010)
+
+        async def normal_clear(hass, address):
+            return 0x00
+
+        with patch.object(
+            coordinator_module, "async_normal_clear_counter", normal_clear
+        ):
+            await self.coordinator.async_clear_counter()
+
+        # A duplicate advertisement carrying the old raw value is ignored.
+        self.coordinator._update_raw_gas(1010)
+        self.assertTrue(self.coordinator._counter_clear_pending)
+        self.assertEqual(self.coordinator.data["gas_total"], 5010)
+
+        self.coordinator._update_raw_gas(0)
+        self.assertFalse(self.coordinator._counter_clear_pending)
+        self.assertEqual(self.coordinator.data["gas_total"], 5010)
+        self.assertEqual(self.coordinator.data["gas_consumption_total"], 10)
+        self.assertEqual(self.coordinator.gas.last_raw, 0)
+        self.assertEqual(self.coordinator.gas.offset, 5010)
+
+        self.coordinator._update_raw_gas(10)
+        self.assertEqual(self.coordinator.data["gas_total"], 5020)
+        self.assertEqual(self.coordinator.data["gas_consumption_total"], 20)
+
+    async def test_clear_accepts_small_nonzero_first_broadcast(self):
+        self.coordinator.data["gas_value"] = 5_000_000
+        await self.coordinator.async_calibrate_gas(9_000_000)
+        self.coordinator._update_raw_gas(5_000_010)
+
+        async def normal_clear(hass, address):
+            return 0x00
+
+        with patch.object(
+            coordinator_module, "async_normal_clear_counter", normal_clear
+        ):
+            await self.coordinator.async_clear_counter()
+
+        self.coordinator._update_raw_gas(10)
+        self.assertFalse(self.coordinator._counter_clear_pending)
+        self.assertEqual(self.coordinator.data["gas_total"], 9_000_010)
+        self.assertEqual(self.coordinator.data["gas_consumption_total"], 10)
+        self.assertEqual(self.coordinator.gas.last_raw, 10)
+
+    async def test_set_counting_pause_and_resume_persist_state(self):
+        actions = []
+
+        async def normal_set(hass, address, action):
+            actions.append(action)
+            return (
+                const_counting_flag_paused
+                if action == coordinator_module.COUNTING_ACTION_PAUSE
+                else 0
+            )
+
+        with patch.object(
+            coordinator_module, "async_normal_set_counting", normal_set
+        ):
+            paused = await self.coordinator.async_set_counting(True)
+            self.assertEqual(
+                paused, {"result": "paused", "counting_paused": True}
+            )
+            self.assertEqual(self.coordinator.data["counter_result"], "已暂停计数")
+
+            restored = Ch592OtaCoordinator(self.hass, self.entry)
+            await restored.async_start()
+            self.assertTrue(restored.data["counting_paused"])
+            await restored.async_stop()
+
+            running = await self.coordinator.async_set_counting(False)
+            self.assertEqual(
+                running, {"result": "running", "counting_paused": False}
+            )
+            self.assertEqual(self.coordinator.data["counter_result"], "已恢复计数")
+
+        self.assertEqual(
+            actions,
+            [
+                coordinator_module.COUNTING_ACTION_PAUSE,
+                coordinator_module.COUNTING_ACTION_RUN,
+            ],
+        )
+
+    async def test_toggle_counting_uses_toggle_action_and_reports_flags(self):
+        actions = []
+
+        async def normal_set(hass, address, action):
+            actions.append(action)
+            return 0x01
+
+        with patch.object(
+            coordinator_module, "async_normal_set_counting", normal_set
+        ):
+            result = await self.coordinator.async_toggle_counting()
+
+        self.assertEqual(actions, [coordinator_module.COUNTING_ACTION_TOGGLE])
+        self.assertEqual(result, {"result": "paused", "counting_paused": True})
+        self.assertTrue(self.coordinator.data["counting_paused"])
+
+    async def test_counter_commands_use_ota_channel_when_in_ota_mode(self):
+        self.coordinator.data["ota_mode"] = True
+        called = []
+
+        async def ota_clear(hass, address, fresh_services=False):
+            called.append(("clear", fresh_services))
+            return 0x01
+
+        async def ota_set(hass, address, action, fresh_services=False):
+            called.append(("set", action, fresh_services))
+            return 0x00
+
+        async def unexpected(*args, **kwargs):
+            raise AssertionError("normal window must not be used in OTA mode")
+
+        with (
+            patch.object(coordinator_module, "async_clear_counter", ota_clear),
+            patch.object(coordinator_module, "async_set_counting", ota_set),
+            patch.object(
+                coordinator_module, "async_normal_clear_counter", unexpected
+            ),
+            patch.object(
+                coordinator_module, "async_normal_set_counting", unexpected
+            ),
+        ):
+            cleared = await self.coordinator.async_clear_counter()
+            resumed = await self.coordinator.async_set_counting(False)
+
+        self.assertEqual(
+            called,
+            [
+                ("clear", False),
+                ("set", coordinator_module.COUNTING_ACTION_RUN, False),
+            ],
+        )
+        self.assertTrue(cleared["counting_paused"])
+        self.assertFalse(resumed["counting_paused"])
+
+    async def test_counter_control_rejected_for_legacy_firmware(self):
+        self.coordinator.data["firmware_version"] = "1.6.2"
+        self.coordinator.data["ota_mode"] = False
+
+        async def unexpected(*args, **kwargs):
+            raise AssertionError("legacy firmware must not be contacted")
+
+        with (
+            patch.object(
+                coordinator_module, "async_normal_clear_counter", unexpected
+            ),
+            patch.object(
+                coordinator_module, "async_normal_set_counting", unexpected
+            ),
+        ):
+            with self.assertRaisesRegex(HomeAssistantError, "1.7.0"):
+                await self.coordinator.async_clear_counter()
+            with self.assertRaisesRegex(HomeAssistantError, "1.7.0"):
+                await self.coordinator.async_toggle_counting()
+
+    async def test_counter_command_waits_for_known_broadcast_version(self):
+        self.coordinator.data["firmware_version"] = None
+        with self.assertRaisesRegex(HomeAssistantError, "普通广播"):
+            await self.coordinator.async_clear_counter()
+
+    async def test_ota_info_updates_counting_paused_only_with_feature_bit(self):
+        self.coordinator._on_ota_info({"features": 0x1D, "counting_paused": True})
+        self.assertTrue(self.coordinator.data["counting_paused"])
+        self.coordinator._on_ota_info({"features": 0x0D, "counting_paused": False})
+        self.assertTrue(self.coordinator.data["counting_paused"])
+
+    async def test_counter_entities_labels_and_button_press(self):
+        _load(f"{PACKAGE}.entity", REPO / "custom_components/ch592_ota/entity.py")
+        button = _load(
+            f"{PACKAGE}.button", REPO / "custom_components/ch592_ota/button.py"
+        )
+        binary = _load(
+            f"{PACKAGE}.binary_sensor",
+            REPO / "custom_components/ch592_ota/binary_sensor.py",
+        )
+        clear_button = button.Ch592ClearCounterButton(self.coordinator)
+        toggle_button = button.Ch592ToggleCountingButton(self.coordinator)
+        paused_sensor = binary.Ch592CountingPausedSensor(self.coordinator)
+        self.assertTrue(clear_button._attr_unique_id.endswith("_clear_counter"))
+        self.assertTrue(toggle_button._attr_unique_id.endswith("_toggle_counting"))
+        self.assertEqual(paused_sensor.is_on, False)
+        self.assertFalse(paused_sensor.available)
+
+        self.coordinator.data["counting_paused"] = True
+        self.coordinator.data["counter_result"] = "已暂停计数"
+        self.assertTrue(paused_sensor.is_on)
+        self.assertTrue(paused_sensor.available)
+        self.assertEqual(
+            paused_sensor.extra_state_attributes, {"last_result": "已暂停计数"}
+        )
+
+        calls = []
+
+        async def fake_clear():
+            calls.append("clear")
+            return {"result": "cleared"}
+
+        async def fake_toggle():
+            calls.append("toggle")
+            return {"result": "paused"}
+
+        with (
+            patch.object(self.coordinator, "async_clear_counter", fake_clear),
+            patch.object(self.coordinator, "async_toggle_counting", fake_toggle),
+        ):
+            await clear_button.async_press()
+            await toggle_button.async_press()
+        self.assertEqual(calls, ["clear", "toggle"])
+
+
+const_counting_flag_paused = coordinator_module.COUNTER_STATUS_PAUSED_FLAG
 
 
 if __name__ == "__main__":

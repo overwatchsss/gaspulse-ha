@@ -115,3 +115,33 @@ cancel_threshold:
       selector:
         text:
 
+clear_counter:
+  name: Clear device counter
+  description: >-
+    Clear the device's built-in raw pulse counter to zero (firmware 1.7.0+).
+    In normal mode the command is sent during the next connectable BTHome
+    broadcast window; Home Assistant totals and consumption are preserved.
+  fields:
+    address:
+      name: Bluetooth address
+      description: Target device address. Optional when only one CH592 is configured.
+      example: "AA:BB:CC:DD:EE:FF"
+      selector:
+        text:
+set_counting:
+  name: Pause or resume counting
+  description: >-
+    Pause or resume pulse counting on the device (firmware 1.7.0+). The state
+    is stored in the device DataFlash and survives reboots.
+  fields:
+    address:
+      name: Bluetooth address
+      description: Target device address. Optional when only one CH592 is configured.
+      example: "AA:BB:CC:DD:EE:FF"
+      selector:
+        text:
+    paused:
+      name: Paused
+      description: "true pauses counting, false resumes it."
+      selector:
+        boolean:
