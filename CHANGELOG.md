@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.10.3
+
+- 新增 `number.*_gas_balance`「燃气账户余额（手动输入）」（单位元），手动输入并持久化保存，不自动扣减、不修改设备。
+- 新增周期统计（基于设备原始计数增量、本地时间跨天/跨月自动归零并持久化）：
+  - `sensor.*_daily_gas_consumption`「今日燃气消耗量」（m³）
+  - `sensor.*_daily_gas_cost`「今日燃气费用」（元，今日阶梯费用增量）
+  - `sensor.*_monthly_gas_consumption`「本月燃气消耗量」（m³）
+  - `sensor.*_monthly_gas_cost`「本月燃气费用」（元，本月阶梯费用增量）
+  - 清零累计用气量时间步重置今日/本月统计与费用。
+- 配合固件 1.8.0 新增 `0x8C DECREMENT_COUNTER`：按钮 `button.*_decrement_counter`「设备计数减0.01立方米」和服务 `ch592_ota.decrement_counter`。按下后设备原始计数减 10（0.01 m³）并持久化广播；HA 同步把 `raw_gas_counter`、`gas_consumption_total`、今日/本月消耗量和费用减 0.01 m³，手动输入的机械表实际读数不变；旧固件（<1.8.0）提示升级。
+- 版本 0.10.3，配套固件 1.8.0；新增 7 项测试，完整测试 138 项通过。
+
 ## 0.10.2
 
 - 修正燃气数据语义（0.7.0 引入的旧行为会导致机械表实际读数随设备脉冲增加）：

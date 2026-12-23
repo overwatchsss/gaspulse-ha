@@ -102,6 +102,21 @@ class GasAccounting:
         """Clear the cumulative consumption statistic; keep manual reading."""
         self.consumption = 0
 
+    def apply_device_decrement(self, units: int = 10) -> bool:
+        """Mirror an explicit device-side decrement of the raw counter.
+
+        The device counter drops by ``units`` (0.001 m3 each) and floors at
+        zero. ``last_raw`` is shifted first so the next broadcast is treated
+        as a normal delta, while consumption is reduced by the same amount.
+        """
+        units = _integer(units, "units", minimum=1)
+        if self.last_raw is None:
+            return False
+        self.last_raw = max(0, self.last_raw - units)
+        self.consumption = max(0, self.consumption - units)
+        self.reset_detected = False
+        return True
+
     def rebase_after_clear(self, raw: int = 0) -> None:
         """Accept a device-side counter clear without changing consumption.
 

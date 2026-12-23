@@ -158,3 +158,17 @@ reset_consumption:
       example: "AA:BB:CC:DD:EE:FF"
       selector:
         text:
+decrement_counter:
+  name: Decrement device counter by 0.01 m3
+  description: >-
+    Subtract 0.01 m3 from the device raw counter (firmware 1.8.0+). All
+    raw-counter-based entities (raw counter, cumulative/daily/monthly
+    consumption and cost) decrease by 0.01 m3; the manual meter reading is
+    unchanged.
+  fields:
+    address:
+      name: Bluetooth address
+      description: Target device address. Optional when only one CH592 is configured.
+      example: "AA:BB:CC:DD:EE:FF"
+      selector:
+        text:

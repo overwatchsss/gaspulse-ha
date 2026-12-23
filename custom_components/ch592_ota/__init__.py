@@ -29,6 +29,7 @@ from .const import (
     SERVICE_CANCEL_GAS,
     SERVICE_CANCEL_THRESHOLD,
     SERVICE_CLEAR_COUNTER,
+    SERVICE_DECREMENT_COUNTER,
     SERVICE_FLASH,
     SERVICE_RESET_CONSUMPTION,
     SERVICE_SET_COUNTING,
@@ -268,6 +269,18 @@ def _async_register_services(hass: HomeAssistant) -> None:
         DOMAIN,
         SERVICE_RESET_CONSUMPTION,
         async_handle_reset_consumption,
+        schema=ABORT_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+
+    async def async_handle_decrement_counter(call: ServiceCall) -> dict[str, object]:
+        coordinator = _get_coordinator(hass, call.data.get(CONF_ADDRESS))
+        return await coordinator.async_decrement_counter()
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_DECREMENT_COUNTER,
+        async_handle_decrement_counter,
         schema=ABORT_SCHEMA,
         supports_response=SupportsResponse.OPTIONAL,
     )

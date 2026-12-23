@@ -26,7 +26,11 @@ async def async_setup_entry(
 ) -> None:
     coordinator: Ch592OtaCoordinator = entry.runtime_data
     async_add_entities(
-        [Ch592GasTargetNumber(coordinator), Ch592ThresholdNumber(coordinator)]
+        [
+            Ch592GasTargetNumber(coordinator),
+            Ch592GasBalanceNumber(coordinator),
+            Ch592ThresholdNumber(coordinator),
+        ]
     )
 
 
@@ -84,6 +88,55 @@ class Ch592GasTargetNumber(NumberEntity):
             "pending_value_m3": round(int(pending) / 1000, 3) if pending is not None else None,  # type: ignore[arg-type]
             "last_result": self.coordinator.data.get("gas_result"),
             "操作说明": "输入查表看到的机械表读数并保存；仅更新机械表实际读数，不随设备原始计数变化；无需按B，不修改设备",
+        }
+
+
+class Ch592GasBalanceNumber(NumberEntity):
+    """Manually entered gas account balance (unit: yuan)."""
+
+    _attr_has_entity_name = True
+    _attr_name = "燃气账户余额（手动输入）"
+    _attr_icon = "mdi:wallet"
+    _attr_native_min_value = 0
+    _attr_native_max_value = 1_000_000
+    _attr_native_step = 0.01
+    _attr_native_unit_of_measurement = "元"
+    _attr_mode = NumberMode.BOX
+    _attr_suggested_display_precision = 2
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, coordinator: Ch592OtaCoordinator) -> None:
+        self.coordinator = coordinator
+        self._address = coordinator.address
+        self._attr_unique_id = f"{self._address}_gas_balance"
+
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(
+            self.coordinator.async_add_listener(self.async_write_ha_state)
+        )
+
+    @property
+    def device_info(self):
+        return build_device_info(self.coordinator)
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def native_value(self) -> float | None:
+        value = self.coordinator.data.get("gas_balance")
+        return round(float(value), 2) if value is not None else None  # type: ignore[arg-type]
+
+    async def async_set_native_value(self, value: float) -> None:
+        await self.coordinator.async_set_balance(value)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, object]:
+        cost = self.coordinator.data.get("gas_cost")
+        return {
+            "gas_cost_total": round(float(cost), 2) if cost is not None else None,  # type: ignore[arg-type]
+            "操作说明": "输入当前燃气账户余额（元），仅保存显示，不修改设备计数",
         }
 
 

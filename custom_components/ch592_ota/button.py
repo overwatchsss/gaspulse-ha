@@ -40,6 +40,7 @@ async def async_setup_entry(
             Ch592ClearCounterButton(coordinator),
             Ch592ToggleCountingButton(coordinator),
             Ch592ResetConsumptionButton(coordinator),
+            Ch592DecrementCounterButton(coordinator),
         ]
     )
 
@@ -261,3 +262,47 @@ class Ch592ResetConsumptionButton(ButtonEntity):
 
     async def async_press(self) -> None:
         await self.coordinator.async_reset_consumption()
+
+
+class Ch592DecrementCounterButton(ButtonEntity):
+    """Subtract 0.01 m3 from the device counter and raw-based entities."""
+
+    _attr_has_entity_name = True
+    _attr_name = "设备计数减0.01立方米"
+    _attr_icon = "mdi:minus-circle-outline"
+    _attr_should_poll = False
+
+    def __init__(self, coordinator: Ch592OtaCoordinator) -> None:
+        self.coordinator = coordinator
+        self._address = coordinator.address
+        self._attr_unique_id = f"{self._address}_decrement_counter"
+
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(
+            self.coordinator.async_add_listener(self.async_write_ha_state)
+        )
+
+    @property
+    def device_info(self):
+        return build_device_info(self.coordinator)
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def extra_state_attributes(self) -> dict[str, object]:
+        raw = self.coordinator.data.get("gas_value")
+        return {
+            "raw_counter_m3": round(int(raw) / 1000, 3) if raw is not None else None,
+            "consumption_m3": (
+                round(int(self.coordinator.data["gas_consumption_total"]) / 1000, 3)
+                if self.coordinator.data.get("gas_consumption_total") is not None
+                else None
+            ),
+            "last_result": self.coordinator.data.get("counter_result"),
+            "counting_paused": self.coordinator.data.get("counting_paused"),
+        }
+
+    async def async_press(self) -> None:
+        await self.coordinator.async_decrement_counter()

@@ -33,6 +33,10 @@ async def async_setup_entry(
             Ch592GasTotalSensor(coordinator, entry),
             Ch592GasConsumptionSensor(coordinator, entry),
             Ch592GasCostSensor(coordinator, entry),
+            Ch592DailyGasConsumptionSensor(coordinator, entry),
+            Ch592DailyGasCostSensor(coordinator, entry),
+            Ch592MonthlyGasConsumptionSensor(coordinator, entry),
+            Ch592MonthlyGasCostSensor(coordinator, entry),
         ]
     )
 
@@ -297,4 +301,74 @@ class Ch592GasCostSensor(Ch592OtaEntity):
             "tier2_cost": data.get("gas_tier2_cost"),
             "tier3_cost": data.get("gas_tier3_cost"),
         }
+
+
+class Ch592DailyGasConsumptionSensor(Ch592GasSensor):
+    """Gas volume consumed since local 00:00 today."""
+
+    _attr_name = "今日燃气消耗量"
+    _attr_icon = "mdi:calendar-today"
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    _data_key = "daily_consumption_total"
+
+    def __init__(self, coordinator, entry) -> None:
+        super().__init__(coordinator, entry, "daily_gas_consumption")
+
+
+class Ch592MonthlyGasConsumptionSensor(Ch592GasSensor):
+    """Gas volume consumed since the 1st of the current local month."""
+
+    _attr_name = "本月燃气消耗量"
+    _attr_icon = "mdi:calendar-month"
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    _data_key = "monthly_consumption_total"
+
+    def __init__(self, coordinator, entry) -> None:
+        super().__init__(coordinator, entry, "monthly_gas_consumption")
+
+
+class Ch592PeriodCostSensor(Ch592OtaEntity):
+    """Base for daily/monthly cost sensors in yuan."""
+
+    _attr_icon = "mdi:currency-cny"
+    _attr_native_unit_of_measurement = "元"
+    _attr_state_class = SensorStateClass.TOTAL
+    _attr_suggested_display_precision = 2
+    _data_key: str
+
+    def __init__(self, coordinator, entry, unique_name: str) -> None:
+        super().__init__(coordinator, entry)
+        self._attr_unique_id = f"{self._address}_{unique_name}"
+
+    @property
+    def native_value(self) -> float | None:
+        value = self.coordinator.data.get(self._data_key)
+        return round(float(value), 2) if value is not None else None  # type: ignore[arg-type]
+
+    @property
+    def available(self) -> bool:
+        return self.coordinator.data.get(self._data_key) is not None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, object]:
+        return {
+            "tier": self.coordinator.data.get("gas_tier"),
+            "balance": self.coordinator.data.get("gas_balance"),
+        }
+
+
+class Ch592DailyGasCostSensor(Ch592PeriodCostSensor):
+    _attr_name = "今日燃气费用"
+    _data_key = "daily_cost"
+
+    def __init__(self, coordinator, entry) -> None:
+        super().__init__(coordinator, entry, "daily_gas_cost")
+
+
+class Ch592MonthlyGasCostSensor(Ch592PeriodCostSensor):
+    _attr_name = "本月燃气费用"
+    _data_key = "monthly_cost"
+
+    def __init__(self, coordinator, entry) -> None:
+        super().__init__(coordinator, entry, "monthly_gas_cost")
 

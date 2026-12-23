@@ -33,6 +33,7 @@ from homeassistant.core import HomeAssistant
 
 from .const import (
     COUNTING_ACTION_PAUSE,
+    CMD_IAP_DECREMENT_COUNTER,
     COUNTING_ACTION_RUN,
     COUNTING_ACTION_TOGGLE,
     CMD_IAP_CLEAR_COUNTER,
@@ -100,6 +101,9 @@ def _le32(data: bytes) -> int:
 COUNTER_UNSUPPORTED_MESSAGE = (
     "设备固件不支持计数器控制（需要 1.7.0 及以上），请先升级固件"
 )
+COUNTER_DECREMENT_UNSUPPORTED_MESSAGE = (
+    "设备固件不支持计数器递减（需要 1.8.0 及以上），请先升级固件"
+)
 _COUNTING_ACTIONS = (
     COUNTING_ACTION_RUN,
     COUNTING_ACTION_PAUSE,
@@ -115,12 +119,15 @@ def counter_frame(cmd: int, arg: int = 0) -> bytes:
     )
 
 
-def _parse_counter_response(response: bytes | None) -> int:
+def _parse_counter_response(
+    response: bytes | None,
+    unsupported_message: str = COUNTER_UNSUPPORTED_MESSAGE,
+) -> int:
     """Validate the 2-byte [status, flags] reply and return the flags byte."""
     if not response:
         raise OtaError("设备没有响应，命令结果未知")
     if response[0] == OTA_STATUS_UNKNOWN_CMD:
-        raise OtaError(COUNTER_UNSUPPORTED_MESSAGE)
+        raise OtaError(unsupported_message)
     if response[0] != OTA_STATUS_OK:
         raise OtaError(f"设备返回错误状态 0x{response[0]:02X}")
     return int(response[1]) if len(response) > 1 else 0
@@ -897,16 +904,32 @@ async def async_normal_set_counting(
     )
 
 
+async def async_normal_decrement_counter(
+    hass: HomeAssistant,
+    address: str,
+    timeout: float = REMOTE_OTA_CONNECT_TIMEOUT,
+) -> int:
+    """Decrement the device raw counter by 0.01 m3 over the normal window."""
+    return await _async_normal_counter_command(
+        hass,
+        address,
+        counter_frame(CMD_IAP_DECREMENT_COUNTER, 0),
+        timeout,
+        unsupported_message=COUNTER_DECREMENT_UNSUPPORTED_MESSAGE,
+    )
+
+
 async def _async_normal_counter_command(
     hass: HomeAssistant,
     address: str,
     frame: bytes,
     timeout: float,
+    unsupported_message: str = COUNTER_UNSUPPORTED_MESSAGE,
 ) -> int:
     response = await _async_normal_exchange(
         hass, address, frame, timeout, error_prefix="普通模式连接失败"
     )
-    return _parse_counter_response(response)
+    return _parse_counter_response(response, unsupported_message)
 
 
 async def async_set_gas(
@@ -1000,6 +1023,22 @@ async def async_set_counting(
         address,
         counter_frame(CMD_IAP_SET_COUNTING, action),
         COUNTER_UNSUPPORTED_MESSAGE,
+        fresh_services=fresh_services,
+    )
+    return int(response[1]) if len(response) > 1 else 0
+
+
+async def async_decrement_counter(
+    hass: HomeAssistant,
+    address: str,
+    fresh_services: bool = False,
+) -> int:
+    """Decrement the device raw counter by 0.01 m3 over the OTA channel."""
+    response = await _async_write_config(
+        hass,
+        address,
+        counter_frame(CMD_IAP_DECREMENT_COUNTER, 0),
+        COUNTER_DECREMENT_UNSUPPORTED_MESSAGE,
         fresh_services=fresh_services,
     )
     return int(response[1]) if len(response) > 1 else 0

@@ -14,12 +14,12 @@ Image A；任何一步失败都会继续跑旧固件。版本号通过 BTHome v2
 
 ## 当前版本与历史实测
 
-> 当前为 **0.10.2**（配套固件 1.7.0）：修正燃气语义——机械表实际读数仅手动输入、不随设备脉冲变化；累计用气量独立按原始计数增量累计；新增阶梯气价设置与燃气费用估算。HA domain、集成目录、服务、实体 ID 与 OTA 协议保持兼容。
+> 当前为 **0.10.3**（配套固件 1.8.0）：新增账户余额输入、今日/本月燃气消耗量与费用、设备计数减 0.01 m³ 按钮。HA domain、集成目录、服务、实体 ID 与 OTA 协议保持兼容。
 
 | 项目 | 值 |
 |------|-----|
-| 集成版本 | **0.10.2** |
-| 固件版本 | **1.7.0** |
+| 集成版本 | **0.10.3** |
+| 固件版本 | **1.8.0** |
 | 一次升级耗时 | 免按键新增普通窗口等待；上传仍用协议 8 单次 CRC32，实际总耗时尚待实机记录 |
 | 供电实测 | CR2032 新电池，OTA 负载下 **3.04 V**，全程无下探 |
 | 结论 | **CR2032 可以完成 OTA**；之前跑不下来是耗时太长（约 20 分钟） |
@@ -269,7 +269,25 @@ cost = min(C, 360) × 3.1 + max(0, min(C, 1080) - 360) × 3.25 + max(0, C - 1080
 - **清零累计用气量**：按钮 `button.*_reset_consumption`（显示为「清零累计用气量」）
   或服务 `ch592_ota.reset_consumption`（0.10.1 起）。只把 HA 侧
   `gas_consumption_total` 统计消耗清零，保留 `gas_total`、offset 和原始计数基线，
-  不需要蓝牙连接；之后新脉冲从 0 继续累计。
+  不需要蓝牙连接；之后新脉冲从 0 继续累计。0.10.3 起同时把今日/本月消耗与费用归零。
+- **设备计数减 0.01 m³**（0.10.3 + 固件 1.8.0）：按钮 `button.*_decrement_counter`
+  （显示为「设备计数减0.01立方米」）或服务 `ch592_ota.decrement_counter`。固件
+  `0x8C DECREMENT_COUNTER` 把设备原始计数减 10（0.001 m³ 单位），写入日志并补发
+  广播；HA 侧同步把 `raw_gas_counter`、`gas_consumption_total`、今日/本月消耗量
+  和对应费用都减 0.01 m³，手动输入的机械表实际读数保持不变。需要固件 **1.8.0+**。
+
+### 账户余额、今日/本月统计（0.10.3）
+
+- `number.*_gas_balance`（「燃气账户余额（手动输入）」，单位元）：手动输入账户余额，
+  持久化保存并显示；不自动扣减、不修改设备。
+- `sensor.*_daily_gas_consumption`（「今日燃气消耗量」，m³）：本地时间 00:00 起
+  基于原始计数增量的当日消耗，跨天自动归零。
+- `sensor.*_daily_gas_cost`（「今日燃气费用」，元）：今日消耗对应的阶梯费用增量
+  （当前累计阶梯费用 - 当日 0 点基准费用）。
+- `sensor.*_monthly_gas_consumption`（「本月燃气消耗量」，m³）：本月 1 日起的累计
+  消耗，跨月自动归零。
+- `sensor.*_monthly_gas_cost`（「本月燃气费用」，元）：本月累计阶梯费用增量。
+- 清零累计用气量时，今日/本月消耗与费用同步归零；清除设备计数器不影响这些统计。
 
 ```yaml
 action: ch592_ota.set_counting
@@ -342,6 +360,12 @@ data:
 | `button.<device>_clear_counter` | 清零设备计数器（固件 ≥1.7.0） |
 | `button.<device>_toggle_counting` | 暂停/恢复计数，点击切换（固件 ≥1.7.0） |
 | `button.<device>_reset_consumption` | 清零累计用气量（HA 统计值，不影响燃气表读数） |
+| `button.<device>_decrement_counter` | 设备计数减 0.01 m³（固件 ≥1.8.0） |
+| `number.<device>_gas_balance` | 燃气账户余额手动输入（元） |
+| `sensor.<device>_daily_gas_consumption` | 今日燃气消耗量（m³） |
+| `sensor.<device>_daily_gas_cost` | 今日燃气费用（元） |
+| `sensor.<device>_monthly_gas_consumption` | 本月燃气消耗量（m³） |
+| `sensor.<device>_monthly_gas_cost` | 本月燃气费用（元） |
 | `binary_sensor.<device>_counting_paused` | 计数是否已暂停 |
 
 `sensor.<device>_ota_status` 的属性是排查问题的主要入口：
@@ -452,6 +476,7 @@ python tools/publish_firmware.py --repo . --notes "改了什么" --push
 | 0.10.0 | 配合固件 1.7.0：新增清零设备计数器、暂停/恢复计数按钮与计数暂停传感器，`clear_counter` / `set_counting` 服务；普通广播窗口直接下发命令，HA 燃气总量与消耗保持连续 |
 | 0.10.1 | 新增「清零累计用气量」按钮与 `ch592_ota.reset_consumption` 服务，只清空统计消耗并保留 `gas_total` 校准与后续累计 |
 | 0.10.2 | 修正语义：机械表实际读数仅手动输入、不随设备脉冲增加；累计用气量基于原始计数增量独立累计（无需先校准）；新增阶梯气量/气价选项与 `sensor.*_gas_cost` 费用估算 |
+| 0.10.3 | 配合固件 1.8.0：新增账户余额输入、今日/本月燃气消耗量与费用传感器、设备计数减 0.01 m³ 按钮与服务（`0x8C`），所有基于原始计数的实体同步减 0.01 |
 
 固件侧：1.2.9 引入按页拆分的 PROGRAM；1.3.0 引入 `0x85` CRC32 校验与 OTA 模式
 电压上报；1.3.1 为电池实测版本；1.4.0 增加 `0x86` 燃气值写入；1.4.1 增加

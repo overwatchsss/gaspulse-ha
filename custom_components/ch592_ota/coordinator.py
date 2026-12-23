@@ -21,13 +21,16 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
 
 from .ble_ota import (
     Ch592OtaClient,
     OtaError,
     OtaMtuError,
     async_clear_counter,
+    async_decrement_counter,
     async_normal_clear_counter,
+    async_normal_decrement_counter,
     async_normal_set_counting,
     async_request_ota,
     async_set_counting,
@@ -37,6 +40,7 @@ from .billing import calculate_cost_for_options
 from .bthome import has_bthome_data, parse_bthome_fields
 from .const import (
     CMD_IAP_CLEAR_COUNTER,
+    CMD_IAP_DECREMENT_COUNTER,
     CMD_IAP_SET_COUNTING,
     CONF_AUTO_INSTALL,
     CONF_FIRMWARE,
@@ -45,6 +49,7 @@ from .const import (
     COUNTING_ACTION_RUN,
     COUNTING_ACTION_TOGGLE,
     COUNTER_CONTROL_MIN_VERSION,
+    COUNTER_DECREMENT_MIN_VERSION,
     COUNTER_STATUS_PAUSED_FLAG,
     DEFAULT_AUTO_INSTALL,
     DEFAULT_FIRMWARE,
@@ -160,6 +165,23 @@ class Ch592OtaCoordinator:
             hass, 1, f"{DOMAIN}.{getattr(entry, 'entry_id', self.address)}.counter"
         )
         self._counter_store_task: asyncio.Task | None = None
+        # Billing periods (today / this month), account balance and costs.
+        self.data["gas_balance"] = None
+        self.data["daily_consumption_total"] = 0
+        self.data["daily_cost"] = 0.0
+        self.data["monthly_consumption_total"] = 0
+        self.data["monthly_cost"] = 0.0
+        self._balance_cents: int | None = None
+        self._day_key: str | None = None
+        self._month_key: str | None = None
+        self._day_consumption = 0
+        self._month_consumption = 0
+        self._day_start_cost = 0.0
+        self._month_start_cost = 0.0
+        self._billing_store = Store(
+            hass, 1, f"{DOMAIN}.{getattr(entry, 'entry_id', self.address)}.billing"
+        )
+        self._billing_store_task: asyncio.Task | None = None
 
     # ------------------------------------------------------------- lifecycle
 
@@ -172,6 +194,7 @@ class Ch592OtaCoordinator:
         except (TypeError, ValueError) as err:
             _LOGGER.warning("燃气校准状态无效，等待重新校准: %s", err)
             self.gas = GasAccounting()
+        await self._async_load_billing_state()
         self._sync_gas_data()
         await self._async_load_threshold_state()
         await self._async_load_counter_state()
@@ -192,8 +215,13 @@ class Ch592OtaCoordinator:
             self._counter_store_task.cancel()
             await asyncio.gather(self._counter_store_task, return_exceptions=True)
         self._counter_store_task = None
+        if self._billing_store_task is not None and not self._billing_store_task.done():
+            self._billing_store_task.cancel()
+            await asyncio.gather(self._billing_store_task, return_exceptions=True)
+        self._billing_store_task = None
         if self.gas.has_state:
             await self._gas_store.async_save(self.gas.to_dict())
+        await self._async_save_billing_state()
         if self._unregister_bt is not None:
             self._unregister_bt()
             self._unregister_bt = None
@@ -356,8 +384,10 @@ class Ch592OtaCoordinator:
         return len(parts) == 3 and parts >= REMOTE_OTA_MIN_VERSION
 
     @staticmethod
-    def counter_control_supported(version: object) -> bool:
-        """Gate normal-mode counter control to firmware >= 1.7.0."""
+    def counter_control_supported(
+        version: object, minimum: tuple[int, ...] = COUNTER_CONTROL_MIN_VERSION
+    ) -> bool:
+        """Gate normal-mode counter control to a minimum firmware version."""
         if version is None:
             return False
         try:
@@ -366,7 +396,7 @@ class Ch592OtaCoordinator:
             )
         except (TypeError, ValueError):
             return False
-        return len(parts) == 3 and parts >= COUNTER_CONTROL_MIN_VERSION
+        return len(parts) == 3 and parts >= minimum
 
     @staticmethod
     def _validate_remote_metadata(image: bytes, meta: dict[str, object]) -> None:
@@ -393,10 +423,32 @@ class Ch592OtaCoordinator:
             if task is not None and not task.done() and task is not current:
                 raise HomeAssistantError("另一项设备操作正在进行，请完成或取消后再试")
 
+    def _roll_periods(self, now, cost: float) -> bool:
+        """Reset daily/monthly counters when the local date rolls over."""
+        today = now.strftime("%Y-%m-%d")
+        month = now.strftime("%Y-%m")
+        changed = False
+        if self._day_key != today:
+            self._day_key = today
+            self._day_consumption = 0
+            self._day_start_cost = float(cost)
+            changed = True
+        if self._month_key != month:
+            self._month_key = month
+            self._month_consumption = 0
+            self._month_start_cost = float(cost)
+            changed = True
+        return changed
+
     def _sync_gas_data(self) -> None:
         billing = calculate_cost_for_options(
             self.gas.consumption, self.entry.options
         )
+        if self._roll_periods(dt_util.now(), billing["cost"]):
+            self._schedule_billing_store()
+        cost = float(billing["cost"])
+        daily_cost = round(max(0.0, cost - self._day_start_cost), 2)
+        monthly_cost = round(max(0.0, cost - self._month_start_cost), 2)
         self.data.update(
             gas_total=self.gas.total,
             gas_consumption_total=self.gas.consumption,
@@ -419,6 +471,15 @@ class Ch592OtaCoordinator:
             gas_price1=billing["price1"],
             gas_price2=billing["price2"],
             gas_price3=billing["price3"],
+            gas_balance=(
+                round(self._balance_cents / 100.0, 2)
+                if self._balance_cents is not None
+                else None
+            ),
+            daily_consumption_total=self._day_consumption,
+            daily_cost=daily_cost,
+            monthly_consumption_total=self._month_consumption,
+            monthly_cost=monthly_cost,
         )
 
     def _update_raw_gas(self, raw: int) -> None:
@@ -438,7 +499,18 @@ class Ch592OtaCoordinator:
                 self._schedule_gas_store()
                 self._schedule_counter_store()
                 return
+        before = self.gas.consumption
         self.gas.accept_raw(raw)
+        delta = self.gas.consumption - before
+        if delta > 0:
+            now = dt_util.now()
+            cost_before = calculate_cost_for_options(
+                before, self.entry.options
+            )["cost"]
+            self._roll_periods(now, float(cost_before))
+            self._day_consumption += delta
+            self._month_consumption += delta
+            self._schedule_billing_store()
         self._sync_gas_data()
         self._schedule_gas_store()
 
@@ -456,6 +528,94 @@ class Ch592OtaCoordinator:
             await self._gas_store.async_save(self.gas.to_dict())
         finally:
             self._gas_store_task = None
+
+    # ------------------------------------------------------- billing periods
+
+    async def _async_load_billing_state(self) -> None:
+        try:
+            stored = await self._billing_store.async_load()
+            if not stored:
+                return
+            if not isinstance(stored, dict):
+                raise ValueError("billing state must be a dict")
+            balance = stored.get("balance_cents")
+            if balance is not None and (type(balance) is not int or balance < 0):
+                raise ValueError("invalid balance_cents")
+            day = stored.get("day_consumption", 0)
+            month = stored.get("month_consumption", 0)
+            if type(day) is not int or day < 0 or type(month) is not int or month < 0:
+                raise ValueError("invalid period consumption")
+            day_start = float(stored.get("day_start_cost", 0.0))
+            month_start = float(stored.get("month_start_cost", 0.0))
+            if day_start < 0 or month_start < 0:
+                raise ValueError("invalid period start cost")
+            self._balance_cents = balance
+            self._day_key = stored.get("day_key")
+            self._month_key = stored.get("month_key")
+            if self._day_key is not None and not isinstance(self._day_key, str):
+                raise ValueError("invalid day_key")
+            if self._month_key is not None and not isinstance(self._month_key, str):
+                raise ValueError("invalid month_key")
+            self._day_consumption = day
+            self._month_consumption = month
+            self._day_start_cost = day_start
+            self._month_start_cost = month_start
+        except (TypeError, ValueError) as err:
+            _LOGGER.warning("计费周期状态无效，已重置: %s", err)
+            self._balance_cents = None
+            self._day_key = None
+            self._month_key = None
+            self._day_consumption = 0
+            self._month_consumption = 0
+            self._day_start_cost = 0.0
+            self._month_start_cost = 0.0
+
+    def _billing_state_for_store(self) -> dict[str, object]:
+        return {
+            "balance_cents": self._balance_cents,
+            "day_key": self._day_key,
+            "month_key": self._month_key,
+            "day_consumption": self._day_consumption,
+            "month_consumption": self._month_consumption,
+            "day_start_cost": round(self._day_start_cost, 4),
+            "month_start_cost": round(self._month_start_cost, 4),
+        }
+
+    async def _async_save_billing_state(self) -> None:
+        await self._billing_store.async_save(self._billing_state_for_store())
+
+    async def _async_save_billing_later(self) -> None:
+        try:
+            await asyncio.sleep(30)
+            await self._async_save_billing_state()
+        finally:
+            self._billing_store_task = None
+
+    def _schedule_billing_store(self) -> None:
+        if self._stopped:
+            return
+        if self._billing_store_task is None or self._billing_store_task.done():
+            self._billing_store_task = self.hass.async_create_task(
+                self._async_save_billing_later()
+            )
+
+    async def async_set_balance(self, yuan: float) -> dict[str, object]:
+        """Store the manually entered gas account balance (unit: yuan)."""
+        try:
+            value = float(yuan)
+        except (TypeError, ValueError) as err:
+            raise HomeAssistantError("余额必须是数字") from err
+        if value != value or value < 0 or value > 1_000_000:
+            raise HomeAssistantError("余额超出范围（0~1000000 元）")
+        self._balance_cents = int(round(value * 100))
+        if self._billing_store_task is not None and not self._billing_store_task.done():
+            self._billing_store_task.cancel()
+            await asyncio.gather(self._billing_store_task, return_exceptions=True)
+        self._billing_store_task = None
+        await self._async_save_billing_state()
+        self._sync_gas_data()
+        self._notify()
+        return {"result": "balance_set", "balance": self._balance_cents / 100}
 
     async def async_calibrate_gas(self, actual_units: int) -> dict[str, object]:
         """Calibrate HA only; never writes the device counter over BLE."""
@@ -487,11 +647,20 @@ class Ch592OtaCoordinator:
         if self._stopped:
             raise HomeAssistantError("设备配置已卸载")
         self.gas.reset_consumption()
+        self._day_consumption = 0
+        self._month_consumption = 0
+        self._day_start_cost = 0.0
+        self._month_start_cost = 0.0
         self._sync_gas_data()
         if self._gas_store_task is not None and not self._gas_store_task.done():
             self._gas_store_task.cancel()
             await asyncio.gather(self._gas_store_task, return_exceptions=True)
         self._gas_store_task = None
+        if self._billing_store_task is not None and not self._billing_store_task.done():
+            self._billing_store_task.cancel()
+            await asyncio.gather(self._billing_store_task, return_exceptions=True)
+        self._billing_store_task = None
+        await self._async_save_billing_state()
         await self._gas_store.async_save(self.gas.to_dict())
         self.data["consumption_result"] = "已清零累计用气量"
         self._notify()
@@ -768,13 +937,20 @@ class Ch592OtaCoordinator:
         """Send clear/set-counting over OTA GATT or the normal window."""
         self._assert_operation_available()
         used_ota = bool(self.data.get("ota_mode"))
+        is_decrement = cmd == CMD_IAP_DECREMENT_COUNTER
+        minimum = (
+            COUNTER_DECREMENT_MIN_VERSION
+            if is_decrement
+            else COUNTER_CONTROL_MIN_VERSION
+        )
         if not used_ota:
             version = self.data.get("firmware_version")
             if version is None:
                 raise HomeAssistantError("尚未收到设备普通广播，请等待设备广播后再操作")
-            if not self.counter_control_supported(version):
+            if not self.counter_control_supported(version, minimum):
+                required = "1.8.0" if is_decrement else "1.7.0"
                 raise HomeAssistantError(
-                    "当前固件不支持计数器控制，需要 1.7.0 及以上，请先升级固件"
+                    f"当前固件不支持计数器控制，需要 {required} 及以上，请先升级固件"
                 )
         try:
             async with self._ble_lock:
@@ -783,6 +959,8 @@ class Ch592OtaCoordinator:
                 if used_ota:
                     if cmd == CMD_IAP_CLEAR_COUNTER:
                         flags = await async_clear_counter(self.hass, self.address)
+                    elif is_decrement:
+                        flags = await async_decrement_counter(self.hass, self.address)
                     else:
                         flags = await async_set_counting(
                             self.hass, self.address, action
@@ -790,6 +968,10 @@ class Ch592OtaCoordinator:
                 else:
                     if cmd == CMD_IAP_CLEAR_COUNTER:
                         flags = await async_normal_clear_counter(
+                            self.hass, self.address
+                        )
+                    elif is_decrement:
+                        flags = await async_normal_decrement_counter(
                             self.hass, self.address
                         )
                     else:
@@ -831,6 +1013,27 @@ class Ch592OtaCoordinator:
         flags = await self._async_counter_command(CMD_IAP_SET_COUNTING, action)
         actual = await self._async_apply_counting_flags(flags)
         return {"result": "paused" if actual else "running", "counting_paused": actual}
+
+    async def async_decrement_counter(self) -> dict[str, object]:
+        """Subtract 0.01 m3 from the device raw counter and all raw-based entities."""
+        flags = await self._async_counter_command(CMD_IAP_DECREMENT_COUNTER)
+        if self.data.get("gas_value") is not None:
+            self.data["gas_value"] = max(0, int(self.data["gas_value"]) - 10)
+        self.gas.apply_device_decrement(10)
+        self._day_consumption = max(0, self._day_consumption - 10)
+        self._month_consumption = max(0, self._month_consumption - 10)
+        self.data["counting_paused"] = bool(flags & COUNTER_STATUS_PAUSED_FLAG)
+        self.data["counter_result"] = "设备计数器已减 0.01 m³"
+        await self._async_save_counter_state()
+        self._sync_gas_data()
+        self._schedule_gas_store()
+        self._schedule_billing_store()
+        self._notify()
+        return {
+            "result": "decremented",
+            "raw": self.data.get("gas_value"),
+            "consumption": self.gas.consumption,
+        }
 
     async def async_toggle_counting(self) -> dict[str, object]:
         """Toggle counting pause on the device; returns the resulting state."""

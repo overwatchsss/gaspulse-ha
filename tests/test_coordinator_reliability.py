@@ -8,6 +8,7 @@ import tempfile
 import types
 import unittest
 import zlib
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -143,6 +144,8 @@ def _install_dependencies():
     _module("homeassistant.helpers.entity", EntityCategory=types.SimpleNamespace(DIAGNOSTIC="diagnostic", CONFIG="config"))
     _module("homeassistant.helpers.entity_platform", AddEntitiesCallback=object)
     _module("homeassistant.helpers.device_registry", CONNECTION_BLUETOOTH="bluetooth", DeviceInfo=dict)
+    _module("homeassistant.util")
+    _module("homeassistant.util.dt", now=lambda: datetime.now())
 
     package = _module(PACKAGE)
     package.__path__ = [str(REPO / "custom_components/ch592_ota")]
@@ -205,6 +208,8 @@ _ble_module = _module(
     async_set_counting=_tracked_counter_command,
     async_normal_clear_counter=_tracked_counter_command,
     async_normal_set_counting=_tracked_counter_command,
+    async_decrement_counter=_tracked_counter_command,
+    async_normal_decrement_counter=_tracked_counter_command,
 )
 _module(
     f"{PACKAGE}.bthome",
@@ -489,8 +494,14 @@ class CoordinatorReliabilityTests(unittest.IsolatedAsyncioTestCase):
             (button.Ch592ClearCounterButton, "清零设备计数器"),
             (button.Ch592ToggleCountingButton, "暂停/恢复计数"),
             (button.Ch592ResetConsumptionButton, "清零累计用气量"),
+            (button.Ch592DecrementCounterButton, "设备计数减0.01立方米"),
             (binary.Ch592CountingPausedSensor, "计数暂停"),
+            (sensor.Ch592DailyGasConsumptionSensor, "今日燃气消耗量"),
+            (sensor.Ch592DailyGasCostSensor, "今日燃气费用"),
+            (sensor.Ch592MonthlyGasConsumptionSensor, "本月燃气消耗量"),
+            (sensor.Ch592MonthlyGasCostSensor, "本月燃气费用"),
             (number.Ch592GasTargetNumber, "机械表实际读数（手动输入）"),
+            (number.Ch592GasBalanceNumber, "燃气账户余额（手动输入）"),
             (number.Ch592ThresholdNumber, "采样阈值（等待OTA写入）"),
         ]
         for entity_class, label in expected:
@@ -544,7 +555,7 @@ class CoordinatorReliabilityTests(unittest.IsolatedAsyncioTestCase):
         await module.async_setup_entry(self.hass, self.entry, added.extend)
 
         self.assertEqual(set(_entity_registry.removed), {gas_id, threshold_id})
-        self.assertEqual(len(added), 6)
+        self.assertEqual(len(added), 7)
         self.assertFalse(
             any(
                 entity._attr_unique_id.endswith(("_write_gas", "_write_threshold"))
@@ -1676,6 +1687,191 @@ class AccountingSemanticsAndBillingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attrs["tier1_cost"], 200.0)
         self.assertEqual(attrs["tier2_cost"], 150.0)
         self.assertEqual(attrs["price1"], 2.0)
+
+
+class PeriodAndDecrementTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.hass = FakeHass()
+        self.entry = types.SimpleNamespace(
+            data={"address": "AA:BB:CC:DD:EE:FF"}, options={}, entry_id="test-entry"
+        )
+        self.coordinator = Ch592OtaCoordinator(self.hass, self.entry)
+        FakeStore.saved.clear()
+        self.coordinator.data["firmware_version"] = "1.8.0"
+
+    async def test_daily_and_monthly_consumption_and_cost_rollover(self):
+        t1 = datetime(2026, 12, 23, 10, 0, 0)
+        with patch.object(coordinator_module.dt_util, "now", return_value=t1):
+            self.coordinator._update_raw_gas(1000)
+            self.coordinator._update_raw_gas(1100)
+        data = self.coordinator.data
+        self.assertEqual(data["daily_consumption_total"], 100)
+        self.assertEqual(data["monthly_consumption_total"], 100)
+        self.assertAlmostEqual(data["daily_cost"], 0.31, places=2)
+        self.assertAlmostEqual(data["monthly_cost"], 0.31, places=2)
+
+        t2 = datetime(2026, 12, 24, 0, 0, 1)
+        with patch.object(coordinator_module.dt_util, "now", return_value=t2):
+            self.coordinator._update_raw_gas(1200)
+        self.assertEqual(data["daily_consumption_total"], 100)
+        self.assertEqual(data["monthly_consumption_total"], 200)
+        self.assertAlmostEqual(data["daily_cost"], 0.31, places=2)
+        self.assertAlmostEqual(data["monthly_cost"], 0.62, places=2)
+
+        t3 = datetime(2027, 1, 1, 0, 0, 1)
+        with patch.object(coordinator_module.dt_util, "now", return_value=t3):
+            self.coordinator._update_raw_gas(1300)
+        self.assertEqual(data["daily_consumption_total"], 100)
+        self.assertEqual(data["monthly_consumption_total"], 100)
+        self.assertAlmostEqual(data["daily_cost"], 0.31, places=2)
+        self.assertAlmostEqual(data["monthly_cost"], 0.31, places=2)
+        self.assertEqual(data["gas_consumption_total"], 300)
+
+    async def test_reset_consumption_also_resets_periods(self):
+        with patch.object(
+            coordinator_module.dt_util,
+            "now",
+            return_value=datetime(2026, 12, 23, 10, 0, 0),
+        ):
+            self.coordinator._update_raw_gas(1000)
+            self.coordinator._update_raw_gas(1100)
+        await self.coordinator.async_reset_consumption()
+        data = self.coordinator.data
+        self.assertEqual(data["gas_consumption_total"], 0)
+        self.assertAlmostEqual(data["gas_cost"], 0.0, places=2)
+        self.assertEqual(data["daily_consumption_total"], 0)
+        self.assertEqual(data["monthly_consumption_total"], 0)
+        self.assertAlmostEqual(data["daily_cost"], 0.0, places=2)
+        self.assertAlmostEqual(data["monthly_cost"], 0.0, places=2)
+
+    async def test_balance_input_persists_and_number_entity(self):
+        result = await self.coordinator.async_set_balance(123.45)
+        self.assertEqual(result, {"result": "balance_set", "balance": 123.45})
+        self.assertEqual(self.coordinator.data["gas_balance"], 123.45)
+
+        _load(f"{PACKAGE}.entity", REPO / "custom_components/ch592_ota/entity.py")
+        number = _load(
+            f"{PACKAGE}.number", REPO / "custom_components/ch592_ota/number.py"
+        )
+        entity = number.Ch592GasBalanceNumber(self.coordinator)
+        self.assertEqual(entity._attr_name, "燃气账户余额（手动输入）")
+        self.assertEqual(entity._attr_native_unit_of_measurement, "元")
+        self.assertEqual(entity.native_value, 123.45)
+        await entity.async_set_native_value(88.8)
+        self.assertEqual(self.coordinator.data["gas_balance"], 88.8)
+
+        await self.coordinator.async_stop()
+        restored = Ch592OtaCoordinator(self.hass, self.entry)
+        await restored.async_start()
+        self.assertEqual(restored.data["gas_balance"], 88.8)
+        await restored.async_stop()
+        with self.assertRaises(HomeAssistantError):
+            await self.coordinator.async_set_balance(-1)
+
+    async def test_period_sensors_and_cost_values(self):
+        with patch.object(
+            coordinator_module.dt_util,
+            "now",
+            return_value=datetime(2026, 12, 23, 10, 0, 0),
+        ):
+            self.coordinator._update_raw_gas(0)
+            for raw in (100_000, 200_000, 300_000, 400_000, 500_000,
+                        600_000, 700_000, 800_000, 900_000, 1_000_000,
+                        1_081_000):
+                self.coordinator._update_raw_gas(raw)
+        _load(f"{PACKAGE}.entity", REPO / "custom_components/ch592_ota/entity.py")
+        module = _load(
+            f"{PACKAGE}.sensor", REPO / "custom_components/ch592_ota/sensor.py"
+        )
+        daily = module.Ch592DailyGasConsumptionSensor(self.coordinator, self.entry)
+        daily_cost = module.Ch592DailyGasCostSensor(self.coordinator, self.entry)
+        monthly = module.Ch592MonthlyGasConsumptionSensor(self.coordinator, self.entry)
+        monthly_cost = module.Ch592MonthlyGasCostSensor(self.coordinator, self.entry)
+        self.assertEqual(daily.native_value, 1081.0)
+        self.assertEqual(monthly.native_value, 1081.0)
+        self.assertEqual(daily_cost.native_value, 3459.95)
+        self.assertEqual(monthly_cost.native_value, 3459.95)
+        self.assertEqual(daily_cost.extra_state_attributes["tier"], 3)
+
+    async def test_decrement_counter_subtracts_from_all_raw_based_entities(self):
+        self.coordinator.data["gas_value"] = 1000
+        await self.coordinator.async_calibrate_gas(5000)
+        with patch.object(
+            coordinator_module.dt_util,
+            "now",
+            return_value=datetime(2026, 12, 23, 10, 0, 0),
+        ):
+            self.coordinator._update_raw_gas(1010)
+        self.assertEqual(self.coordinator.data["gas_consumption_total"], 10)
+        self.assertEqual(self.coordinator.data["daily_consumption_total"], 10)
+        self.assertEqual(self.coordinator.data["monthly_consumption_total"], 10)
+
+        calls = []
+
+        async def normal_decrement(hass, address):
+            calls.append((hass, address))
+            return 0x00
+
+        with patch.object(
+            coordinator_module,
+            "async_normal_decrement_counter",
+            normal_decrement,
+        ):
+            result = await self.coordinator.async_decrement_counter()
+
+        self.assertEqual(calls, [(self.hass, self.coordinator.address)])
+        self.assertEqual(result["result"], "decremented")
+        self.assertEqual(result["raw"], 1000)
+        self.assertEqual(result["consumption"], 0)
+        data = self.coordinator.data
+        self.assertEqual(data["gas_value"], 1000)
+        self.assertEqual(data["gas_consumption_total"], 0)
+        self.assertEqual(data["daily_consumption_total"], 0)
+        self.assertEqual(data["monthly_consumption_total"], 0)
+        self.assertAlmostEqual(data["gas_cost"], 0.0, places=2)
+        # Manual mechanical reading is never changed by raw adjustments.
+        self.assertEqual(data["gas_total"], 5000)
+        self.assertEqual(data["counter_result"], "设备计数器已减 0.01 m³")
+
+        # Next broadcast at the decremented raw value is not treated as a reset.
+        self.coordinator._update_raw_gas(1000)
+        self.assertFalse(data["gas_reset_detected"])
+        self.assertEqual(data["gas_consumption_total"], 0)
+        self.coordinator._update_raw_gas(1010)
+        self.assertEqual(data["gas_consumption_total"], 10)
+
+    async def test_decrement_counter_requires_firmware_180(self):
+        self.coordinator.data["firmware_version"] = "1.7.0"
+
+        async def unexpected(*args, **kwargs):
+            raise AssertionError("legacy firmware must not be contacted")
+
+        with patch.object(
+            coordinator_module, "async_normal_decrement_counter", unexpected
+        ):
+            with self.assertRaisesRegex(HomeAssistantError, "1.8.0"):
+                await self.coordinator.async_decrement_counter()
+
+    async def test_decrement_button_entity_press(self):
+        _load(f"{PACKAGE}.entity", REPO / "custom_components/ch592_ota/entity.py")
+        module = _load(
+            f"{PACKAGE}.button", REPO / "custom_components/ch592_ota/button.py"
+        )
+        button = module.Ch592DecrementCounterButton(self.coordinator)
+        self.assertEqual(button._attr_name, "设备计数减0.01立方米")
+        self.assertTrue(button._attr_unique_id.endswith("_decrement_counter"))
+        calls = []
+
+        async def fake_decrement():
+            calls.append("decrement")
+            return {"result": "decremented"}
+
+        with patch.object(
+            self.coordinator, "async_decrement_counter", fake_decrement
+        ):
+            await button.async_press()
+        self.assertEqual(calls, ["decrement"])
+        self.assertEqual(button.extra_state_attributes["last_result"], None)
 
 
 if __name__ == "__main__":
