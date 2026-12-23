@@ -44,6 +44,7 @@ SERVICE_SET_THRESHOLD = "set_threshold"
 SERVICE_CANCEL_THRESHOLD = "cancel_threshold"
 SERVICE_CLEAR_COUNTER = "clear_counter"
 SERVICE_SET_COUNTING = "set_counting"
+SERVICE_RESET_CONSUMPTION = "reset_consumption"
 # Development helper: re-import the integration from disk without a HA restart.
 SERVICE_RELOAD_CODE = "reload_code"
 

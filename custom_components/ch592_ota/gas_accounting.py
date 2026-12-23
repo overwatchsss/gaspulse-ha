@@ -72,6 +72,10 @@ class GasAccounting:
         self.reset_detected = False
         return True
 
+    def reset_consumption(self) -> None:
+        """Clear the statistical consumption while keeping calibration."""
+        self.consumption = 0
+
     def rebase_after_clear(self, raw: int = 0) -> None:
         """Accept a device-side counter clear without changing totals.
 

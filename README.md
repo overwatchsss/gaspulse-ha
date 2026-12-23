@@ -14,11 +14,11 @@ Image A；任何一步失败都会继续跑旧固件。版本号通过 BTHome v2
 
 ## 当前版本与历史实测
 
-> 当前为 **0.10.0**（配套固件 1.7.0）：新增设备计数器清零与计数暂停/恢复控制。HA domain、集成目录、服务、实体 ID 与 OTA 协议保持兼容。
+> 当前为 **0.10.1**（配套固件 1.7.0）：新增 HA 侧「清零累计用气量」按钮与服务。HA domain、集成目录、服务、实体 ID 与 OTA 协议保持兼容。
 
 | 项目 | 值 |
 |------|-----|
-| 集成版本 | **0.10.0** |
+| 集成版本 | **0.10.1** |
 | 固件版本 | **1.7.0** |
 | 一次升级耗时 | 免按键新增普通窗口等待；上传仍用协议 8 单次 CRC32，实际总耗时尚待实机记录 |
 | 供电实测 | CR2032 新电池，OTA 负载下 **3.04 V**，全程无下探 |
@@ -252,6 +252,10 @@ data:
   设备已在 OTA 模式时直接走现有 OTA GATT 通道。
 - 需要固件 **1.7.0 及以上**；旧固件会提示先升级。两条命令与阈值/OTA 共用 BLE
   互斥锁，升级或配置任务进行中会被拒绝。
+- **清零累计用气量**：按钮 `button.*_reset_consumption`（显示为「清零累计用气量」）
+  或服务 `ch592_ota.reset_consumption`（0.10.1 起）。只把 HA 侧
+  `gas_consumption_total` 统计消耗清零，保留 `gas_total`、offset 和原始计数基线，
+  不需要蓝牙连接；之后新脉冲从 0 继续累计。
 
 ```yaml
 action: ch592_ota.set_counting
@@ -321,6 +325,7 @@ data:
 | `button.<device>_cancel_pending_writes` | 取消待写入阈值 |
 | `button.<device>_clear_counter` | 清零设备计数器（固件 ≥1.7.0） |
 | `button.<device>_toggle_counting` | 暂停/恢复计数，点击切换（固件 ≥1.7.0） |
+| `button.<device>_reset_consumption` | 清零累计用气量（HA 统计值，不影响燃气表读数） |
 | `binary_sensor.<device>_counting_paused` | 计数是否已暂停 |
 
 `sensor.<device>_ota_status` 的属性是排查问题的主要入口：
@@ -429,6 +434,7 @@ python tools/publish_firmware.py --repo . --notes "改了什么" --push
 | 0.8.3 | 首次连接前预清所有可见 ESPHome 代理缓存；恢复单次 65 秒期限并补齐本地蓝牙与失败回退 |
 | 0.8.4 | 自动升级默认关闭；无可靠原始 OTA 广播时禁止自动刷写；修正文档与问题反馈入口 |
 | 0.10.0 | 配合固件 1.7.0：新增清零设备计数器、暂停/恢复计数按钮与计数暂停传感器，`clear_counter` / `set_counting` 服务；普通广播窗口直接下发命令，HA 燃气总量与消耗保持连续 |
+| 0.10.1 | 新增「清零累计用气量」按钮与 `ch592_ota.reset_consumption` 服务，只清空统计消耗并保留 `gas_total` 校准与后续累计 |
 
 固件侧：1.2.9 引入按页拆分的 PROGRAM；1.3.0 引入 `0x85` CRC32 校验与 OTA 模式
 电压上报；1.3.1 为电池实测版本；1.4.0 增加 `0x86` 燃气值写入；1.4.1 增加

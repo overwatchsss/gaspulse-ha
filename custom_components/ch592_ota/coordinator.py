@@ -153,6 +153,7 @@ class Ch592OtaCoordinator:
         # Device counter clear / counting pause (firmware >= 1.7.0).
         self.data["counting_paused"] = None
         self.data["counter_result"] = None
+        self.data["consumption_result"] = None
         self._counter_clear_pending = False
         self._counter_store = Store(
             hass, 1, f"{DOMAIN}.{getattr(entry, 'entry_id', self.address)}.counter"
@@ -458,6 +459,25 @@ class Ch592OtaCoordinator:
             "offset": self.gas.offset / 1000,
             "raw": raw / 1000,
         }
+
+    async def async_reset_consumption(self) -> dict[str, object]:
+        """Clear the cumulative consumption statistic (HA-only, no BLE).
+
+        Calibration (offset/total/last_raw) is preserved, so gas_total stays
+        unchanged and future pulses keep accumulating from zero consumption.
+        """
+        if self._stopped:
+            raise HomeAssistantError("设备配置已卸载")
+        self.gas.reset_consumption()
+        self._sync_gas_data()
+        if self._gas_store_task is not None and not self._gas_store_task.done():
+            self._gas_store_task.cancel()
+            await asyncio.gather(self._gas_store_task, return_exceptions=True)
+        self._gas_store_task = None
+        await self._gas_store.async_save(self.gas.to_dict())
+        self.data["consumption_result"] = "已清零累计用气量"
+        self._notify()
+        return {"result": "reset", "consumption": self.gas.consumption}
 
     # ----------------------------------------------------------- gas value
 

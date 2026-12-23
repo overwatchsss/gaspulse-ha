@@ -145,3 +145,16 @@ set_counting:
       description: "true pauses counting, false resumes it."
       selector:
         boolean:
+reset_consumption:
+  name: Reset cumulative gas consumption
+  description: >-
+    Clear the HA-side 累计用气量（统计） statistic to zero. The calibrated
+    gas_total, offset and future pulse accumulation are preserved; no BLE
+    connection is needed.
+  fields:
+    address:
+      name: Bluetooth address
+      description: Target device address. Optional when only one CH592 is configured.
+      example: "AA:BB:CC:DD:EE:FF"
+      selector:
+        text:

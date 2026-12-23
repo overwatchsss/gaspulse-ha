@@ -485,6 +485,7 @@ class CoordinatorReliabilityTests(unittest.IsolatedAsyncioTestCase):
             (button.Ch592CancelPendingButton, "取消待写入"),
             (button.Ch592ClearCounterButton, "清零设备计数器"),
             (button.Ch592ToggleCountingButton, "暂停/恢复计数"),
+            (button.Ch592ResetConsumptionButton, "清零累计用气量"),
             (binary.Ch592CountingPausedSensor, "计数暂停"),
             (number.Ch592GasTargetNumber, "机械表实际读数（输入后自动校准）"),
             (number.Ch592ThresholdNumber, "采样阈值（等待OTA写入）"),
@@ -540,7 +541,7 @@ class CoordinatorReliabilityTests(unittest.IsolatedAsyncioTestCase):
         await module.async_setup_entry(self.hass, self.entry, added.extend)
 
         self.assertEqual(set(_entity_registry.removed), {gas_id, threshold_id})
-        self.assertEqual(len(added), 5)
+        self.assertEqual(len(added), 6)
         self.assertFalse(
             any(
                 entity._attr_unique_id.endswith(("_write_gas", "_write_threshold"))
@@ -1491,6 +1492,72 @@ class CounterControlTests(unittest.IsolatedAsyncioTestCase):
 
 
 const_counting_flag_paused = coordinator_module.COUNTER_STATUS_PAUSED_FLAG
+
+
+class ResetConsumptionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.hass = FakeHass()
+        self.entry = types.SimpleNamespace(
+            data={"address": "AA:BB:CC:DD:EE:FF"}, options={}, entry_id="test-entry"
+        )
+        self.coordinator = Ch592OtaCoordinator(self.hass, self.entry)
+        FakeStore.saved.clear()
+
+    async def _calibrated_with_consumption(self):
+        self.coordinator.data["gas_value"] = 1000
+        await self.coordinator.async_calibrate_gas(5000)
+        self.coordinator._update_raw_gas(1010)
+        self.assertEqual(self.coordinator.data["gas_total"], 5010)
+        self.assertEqual(self.coordinator.data["gas_consumption_total"], 10)
+
+    async def test_reset_consumption_keeps_total_and_future_counting(self):
+        await self._calibrated_with_consumption()
+
+        result = await self.coordinator.async_reset_consumption()
+
+        self.assertEqual(result, {"result": "reset", "consumption": 0})
+        self.assertEqual(self.coordinator.data["gas_consumption_total"], 0)
+        self.assertEqual(self.coordinator.data["gas_total"], 5010)
+        self.assertEqual(self.coordinator.gas.offset, 4000)
+        self.assertEqual(self.coordinator.gas.last_raw, 1010)
+        self.assertEqual(self.coordinator.data["consumption_result"], "已清零累计用气量")
+
+        self.coordinator._update_raw_gas(1020)
+        self.assertEqual(self.coordinator.data["gas_consumption_total"], 10)
+        self.assertEqual(self.coordinator.data["gas_total"], 5020)
+
+    async def test_reset_consumption_survives_restart(self):
+        await self._calibrated_with_consumption()
+        await self.coordinator.async_reset_consumption()
+
+        restored = Ch592OtaCoordinator(self.hass, self.entry)
+        await restored.async_start()
+        self.assertEqual(restored.data["gas_consumption_total"], 0)
+        self.assertEqual(restored.data["gas_total"], 5010)
+        await restored.async_stop()
+
+    async def test_reset_consumption_button_presses_coordinator(self):
+        _load(f"{PACKAGE}.entity", REPO / "custom_components/ch592_ota/entity.py")
+        module = _load(
+            f"{PACKAGE}.button", REPO / "custom_components/ch592_ota/button.py"
+        )
+        await self._calibrated_with_consumption()
+        button = module.Ch592ResetConsumptionButton(self.coordinator)
+        self.assertTrue(button._attr_unique_id.endswith("_reset_consumption"))
+        self.assertEqual(button._attr_name, "清零累计用气量")
+
+        await button.async_press()
+
+        self.assertEqual(self.coordinator.data["gas_consumption_total"], 0)
+        self.assertEqual(button.extra_state_attributes["consumption_m3"], 0.0)
+        self.assertEqual(
+            button.extra_state_attributes["last_result"], "已清零累计用气量"
+        )
+
+    async def test_reset_consumption_rejected_after_stop(self):
+        await self.coordinator.async_stop()
+        with self.assertRaises(HomeAssistantError):
+            await self.coordinator.async_reset_consumption()
 
 
 if __name__ == "__main__":

@@ -39,6 +39,7 @@ async def async_setup_entry(
             Ch592CancelPendingButton(coordinator),
             Ch592ClearCounterButton(coordinator),
             Ch592ToggleCountingButton(coordinator),
+            Ch592ResetConsumptionButton(coordinator),
         ]
     )
 
@@ -218,3 +219,45 @@ class Ch592ToggleCountingButton(ButtonEntity):
 
     async def async_press(self) -> None:
         await self.coordinator.async_toggle_counting()
+
+
+class Ch592ResetConsumptionButton(ButtonEntity):
+    """Clear the cumulative consumption statistic in Home Assistant."""
+
+    _attr_has_entity_name = True
+    _attr_name = "清零累计用气量"
+    _attr_icon = "mdi:chart-line-variant"
+    _attr_should_poll = False
+
+    def __init__(self, coordinator: Ch592OtaCoordinator) -> None:
+        self.coordinator = coordinator
+        self._address = coordinator.address
+        self._attr_unique_id = f"{self._address}_reset_consumption"
+
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(
+            self.coordinator.async_add_listener(self.async_write_ha_state)
+        )
+
+    @property
+    def device_info(self):
+        return build_device_info(self.coordinator)
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def extra_state_attributes(self) -> dict[str, object]:
+        consumption = self.coordinator.data.get("gas_consumption_total")
+        return {
+            "consumption_m3": (
+                round(int(consumption) / 1000, 3)
+                if consumption is not None
+                else None
+            ),
+            "last_result": self.coordinator.data.get("consumption_result"),
+        }
+
+    async def async_press(self) -> None:
+        await self.coordinator.async_reset_consumption()

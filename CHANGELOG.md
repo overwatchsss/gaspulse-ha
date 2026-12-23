@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.1
+
+- 新增按钮实体「清零累计用气量」（`button.*_reset_consumption`）和服务 `ch592_ota.reset_consumption`：把 HA 侧 `gas_consumption_total` 清零，保留 `gas_total`、offset、last_raw 等校准基线，后续新脉冲从 0 继续累计。
+- 纯 HA 本地操作，不走 BLE，不修改设备计数器与 DataFlash；`sensor.*_ota_status` 新增 `consumption_result` 属性。
+- 新增 4 项测试（清零保总量、重启恢复、按钮属性/按压、卸载后拒绝）；完整测试 124 项通过。
+
 ## 0.10.0
 
 - 配合固件 1.7.0：新增 `0x89 CLEAR_COUNTER`、`0x8A SET_COUNTING`、`0x8B GET_STATUS` 协议支持；普通模式通过 `_async_normal_exchange` 在下一个普通广播窗口写固定 6 字节帧并读取 `[status, flags]`，OTA 模式下复用现有配置写入通道。
