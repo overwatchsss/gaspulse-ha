@@ -10,6 +10,18 @@ CONF_CHUNK = "chunk"
 CONF_MANIFEST = "manifest_url"
 CONF_AUTO_INSTALL = "auto_install_on_ota_mode"
 
+# Tiered gas tariff options (progressive pricing, m3 and CNY/m3).
+CONF_TIER1_LIMIT = "tier1_limit_m3"
+CONF_TIER2_LIMIT = "tier2_limit_m3"
+CONF_TIER1_PRICE = "tier1_price"
+CONF_TIER2_PRICE = "tier2_price"
+CONF_TIER3_PRICE = "tier3_price"
+DEFAULT_TIER1_LIMIT_M3 = 360.0
+DEFAULT_TIER2_LIMIT_M3 = 1080.0
+DEFAULT_TIER1_PRICE = 3.1
+DEFAULT_TIER2_PRICE = 3.25
+DEFAULT_TIER3_PRICE = 3.95
+
 # Automatic installation is opt-in: entering OTA mode alone is not consent.
 DEFAULT_AUTO_INSTALL = False
 

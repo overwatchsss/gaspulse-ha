@@ -1,4 +1,12 @@
-"""Integer-only accounting for a raw CH592 counter and HA calibration."""
+"""Integer-only accounting for a raw CH592 counter and manual meter readings.
+
+Two independent values are maintained:
+
+* ``total`` — the mechanical meter reading last entered by the user. It only
+  changes when the user inputs a new reading; device pulses never move it.
+* ``consumption`` — cumulative gas consumption derived solely from positive
+  deltas of the device raw counter, reset only by an explicit user reset.
+"""
 
 from __future__ import annotations
 
@@ -23,8 +31,11 @@ def _integer(value, name, *, minimum=None, maximum=None):
 
 @dataclass
 class GasAccounting:
+    # offset is the difference (manual reading - raw) captured at input time.
     offset: int | None = None
+    # total is the manually entered mechanical meter reading (0.001 m3).
     total: int | None = None
+    # consumption is the sum of positive device raw deltas (0.001 m3).
     consumption: int = 0
     last_raw: int | None = None
     wraps: int = 0
@@ -33,7 +44,15 @@ class GasAccounting:
 
     @property
     def calibrated(self) -> bool:
-        return self.offset is not None and self.total is not None and self.last_raw is not None
+        return self.offset is not None and self.total is not None
+
+    @property
+    def has_state(self) -> bool:
+        return (
+            self.total is not None
+            or self.last_raw is not None
+            or self.consumption != 0
+        )
 
     @property
     def effective_offset(self) -> int | None:
@@ -42,6 +61,7 @@ class GasAccounting:
         return self.offset + self.wraps * COUNTER_MODULO
 
     def calibrate(self, raw: int, actual: int, when: str | None = None) -> None:
+        """Store a manually observed meter reading and align the raw baseline."""
         raw = _integer(raw, "raw", minimum=0, maximum=COUNTER_MAX)
         actual = _integer(actual, "actual", minimum=0)
         self.offset = actual - raw
@@ -52,9 +72,16 @@ class GasAccounting:
         self.calibrated_at = when or datetime.now(UTC).isoformat()
 
     def accept_raw(self, raw: int) -> bool:
+        """Accumulate consumption from device raw counter deltas.
+
+        Works with or without a manually entered meter reading. The manual
+        ``total`` is deliberately left untouched.
+        """
         raw = _integer(raw, "raw", minimum=0, maximum=COUNTER_MAX)
-        if not self.calibrated:
-            return False
+        if self.last_raw is None:
+            self.last_raw = raw
+            self.reset_detected = False
+            return True
         if raw == self.last_raw:
             self.reset_detected = False
             return True
@@ -67,29 +94,27 @@ class GasAccounting:
         if raw < self.last_raw:
             self.wraps += 1
         self.last_raw = raw
-        self.total += delta
         self.consumption += delta
         self.reset_detected = False
         return True
 
     def reset_consumption(self) -> None:
-        """Clear the statistical consumption while keeping calibration."""
+        """Clear the cumulative consumption statistic; keep manual reading."""
         self.consumption = 0
 
     def rebase_after_clear(self, raw: int = 0) -> None:
-        """Accept a device-side counter clear without changing totals.
+        """Accept a device-side counter clear without changing consumption.
 
         The device counter restarts at zero (or at a small value if a pulse
-        slipped in before the first broadcast). Totals and consumption are
-        preserved; only the offset is recomputed so future deltas count on.
+        slipped in before the first broadcast). The manual reading and the
+        cumulative consumption are preserved; the raw baseline is rebased.
         """
         raw = _integer(raw, "raw", minimum=0, maximum=COUNTER_MAX)
-        if not self.calibrated:
-            return
-        self.offset = self.total - raw
         self.last_raw = raw
         self.wraps = 0
         self.reset_detected = False
+        if self.total is not None:
+            self.offset = self.total - raw
 
     def to_dict(self) -> dict[str, object]:
         return {

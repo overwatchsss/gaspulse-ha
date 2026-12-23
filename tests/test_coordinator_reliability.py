@@ -148,6 +148,7 @@ def _install_dependencies():
     package.__path__ = [str(REPO / "custom_components/ch592_ota")]
     _load(f"{PACKAGE}.const", REPO / "custom_components/ch592_ota/const.py")
     _load(f"{PACKAGE}.gas_accounting", REPO / "custom_components/ch592_ota/gas_accounting.py")
+    _load(f"{PACKAGE}.billing", REPO / "custom_components/ch592_ota/billing.py")
     return package
 
 
@@ -407,7 +408,8 @@ class CoordinatorReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.coordinator.data["gas_total"], 900)
         self.assertEqual(self.coordinator.data["gas_consumption_total"], 0)
         self.coordinator._update_raw_gas(1010)
-        self.assertEqual(self.coordinator.data["gas_total"], 910)
+        # Device pulses only grow consumption; the manual reading stays put.
+        self.assertEqual(self.coordinator.data["gas_total"], 900)
         self.assertEqual(self.coordinator.data["gas_consumption_total"], 10)
 
     async def test_calibration_state_is_restored_on_start(self):
@@ -417,7 +419,7 @@ class CoordinatorReliabilityTests(unittest.IsolatedAsyncioTestCase):
         await self.coordinator.async_stop()
         restored = Ch592OtaCoordinator(self.hass, self.entry)
         await restored.async_start()
-        self.assertEqual(restored.data["gas_total"], 5010)
+        self.assertEqual(restored.data["gas_total"], 5000)
         self.assertEqual(restored.data["gas_consumption_total"], 10)
         await restored.async_stop()
 
@@ -431,7 +433,7 @@ class CoordinatorReliabilityTests(unittest.IsolatedAsyncioTestCase):
         total = module.Ch592GasTotalSensor(self.coordinator, self.entry)
         consumption = module.Ch592GasConsumptionSensor(self.coordinator, self.entry)
         self.assertEqual(raw.native_value, 1.01)
-        self.assertEqual(total.native_value, 0.91)
+        self.assertEqual(total.native_value, 0.9)
         self.assertEqual(consumption.native_value, 0.01)
         self.assertEqual(total.extra_state_attributes["offset_m3"], -0.1)
 
@@ -475,8 +477,9 @@ class CoordinatorReliabilityTests(unittest.IsolatedAsyncioTestCase):
             (sensor.Ch592OtaStatusSensor, "升级状态"),
             (sensor.Ch592OtaProgressSensor, "升级进度"),
             (sensor.Ch592RawGasCounterSensor, "设备原始计数"),
-            (sensor.Ch592GasTotalSensor, "燃气表读数"),
+            (sensor.Ch592GasTotalSensor, "机械表实际读数"),
             (sensor.Ch592GasConsumptionSensor, "累计用气量（统计）"),
+            (sensor.Ch592GasCostSensor, "燃气费用估算"),
             (sensor.Ch592CurrentThresholdSensor, "当前采样阈值（P/N按键调整）"),
             (binary.Ch592OtaModeSensor, "OTA模式"),
             (update.Ch592FirmwareUpdateEntity, "固件更新"),
@@ -487,7 +490,7 @@ class CoordinatorReliabilityTests(unittest.IsolatedAsyncioTestCase):
             (button.Ch592ToggleCountingButton, "暂停/恢复计数"),
             (button.Ch592ResetConsumptionButton, "清零累计用气量"),
             (binary.Ch592CountingPausedSensor, "计数暂停"),
-            (number.Ch592GasTargetNumber, "机械表实际读数（输入后自动校准）"),
+            (number.Ch592GasTargetNumber, "机械表实际读数（手动输入）"),
             (number.Ch592ThresholdNumber, "采样阈值（等待OTA写入）"),
         ]
         for entity_class, label in expected:
@@ -1291,17 +1294,17 @@ class CounterControlTests(unittest.IsolatedAsyncioTestCase):
         # A duplicate advertisement carrying the old raw value is ignored.
         self.coordinator._update_raw_gas(1010)
         self.assertTrue(self.coordinator._counter_clear_pending)
-        self.assertEqual(self.coordinator.data["gas_total"], 5010)
+        self.assertEqual(self.coordinator.data["gas_total"], 5000)
 
         self.coordinator._update_raw_gas(0)
         self.assertFalse(self.coordinator._counter_clear_pending)
-        self.assertEqual(self.coordinator.data["gas_total"], 5010)
+        self.assertEqual(self.coordinator.data["gas_total"], 5000)
         self.assertEqual(self.coordinator.data["gas_consumption_total"], 10)
         self.assertEqual(self.coordinator.gas.last_raw, 0)
-        self.assertEqual(self.coordinator.gas.offset, 5010)
+        self.assertEqual(self.coordinator.gas.offset, 5000)
 
         self.coordinator._update_raw_gas(10)
-        self.assertEqual(self.coordinator.data["gas_total"], 5020)
+        self.assertEqual(self.coordinator.data["gas_total"], 5000)
         self.assertEqual(self.coordinator.data["gas_consumption_total"], 20)
 
     async def test_clear_accepts_small_nonzero_first_broadcast(self):
@@ -1319,7 +1322,7 @@ class CounterControlTests(unittest.IsolatedAsyncioTestCase):
 
         self.coordinator._update_raw_gas(10)
         self.assertFalse(self.coordinator._counter_clear_pending)
-        self.assertEqual(self.coordinator.data["gas_total"], 9_000_010)
+        self.assertEqual(self.coordinator.data["gas_total"], 9_000_000)
         self.assertEqual(self.coordinator.data["gas_consumption_total"], 10)
         self.assertEqual(self.coordinator.gas.last_raw, 10)
 
@@ -1507,7 +1510,7 @@ class ResetConsumptionTests(unittest.IsolatedAsyncioTestCase):
         self.coordinator.data["gas_value"] = 1000
         await self.coordinator.async_calibrate_gas(5000)
         self.coordinator._update_raw_gas(1010)
-        self.assertEqual(self.coordinator.data["gas_total"], 5010)
+        self.assertEqual(self.coordinator.data["gas_total"], 5000)
         self.assertEqual(self.coordinator.data["gas_consumption_total"], 10)
 
     async def test_reset_consumption_keeps_total_and_future_counting(self):
@@ -1517,14 +1520,14 @@ class ResetConsumptionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result, {"result": "reset", "consumption": 0})
         self.assertEqual(self.coordinator.data["gas_consumption_total"], 0)
-        self.assertEqual(self.coordinator.data["gas_total"], 5010)
+        self.assertEqual(self.coordinator.data["gas_total"], 5000)
         self.assertEqual(self.coordinator.gas.offset, 4000)
         self.assertEqual(self.coordinator.gas.last_raw, 1010)
         self.assertEqual(self.coordinator.data["consumption_result"], "已清零累计用气量")
 
         self.coordinator._update_raw_gas(1020)
         self.assertEqual(self.coordinator.data["gas_consumption_total"], 10)
-        self.assertEqual(self.coordinator.data["gas_total"], 5020)
+        self.assertEqual(self.coordinator.data["gas_total"], 5000)
 
     async def test_reset_consumption_survives_restart(self):
         await self._calibrated_with_consumption()
@@ -1533,7 +1536,7 @@ class ResetConsumptionTests(unittest.IsolatedAsyncioTestCase):
         restored = Ch592OtaCoordinator(self.hass, self.entry)
         await restored.async_start()
         self.assertEqual(restored.data["gas_consumption_total"], 0)
-        self.assertEqual(restored.data["gas_total"], 5010)
+        self.assertEqual(restored.data["gas_total"], 5000)
         await restored.async_stop()
 
     async def test_reset_consumption_button_presses_coordinator(self):
@@ -1558,6 +1561,121 @@ class ResetConsumptionTests(unittest.IsolatedAsyncioTestCase):
         await self.coordinator.async_stop()
         with self.assertRaises(HomeAssistantError):
             await self.coordinator.async_reset_consumption()
+
+
+class AccountingSemanticsAndBillingTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.hass = FakeHass()
+        self.entry = types.SimpleNamespace(
+            data={"address": "AA:BB:CC:DD:EE:FF"}, options={}, entry_id="test-entry"
+        )
+        self.coordinator = Ch592OtaCoordinator(self.hass, self.entry)
+        FakeStore.saved.clear()
+
+    async def test_raw_consumption_accumulates_without_manual_reading(self):
+        self.coordinator._update_raw_gas(1000)
+        self.assertIsNone(self.coordinator.data["gas_total"])
+        self.assertEqual(self.coordinator.data["gas_consumption_total"], 0)
+
+        self.coordinator._update_raw_gas(1010)
+        self.assertIsNone(self.coordinator.data["gas_total"])
+        self.assertEqual(self.coordinator.data["gas_value"], 1010)
+        self.assertEqual(self.coordinator.data["gas_consumption_total"], 10)
+
+        await self.coordinator.async_stop()
+        restored = Ch592OtaCoordinator(self.hass, self.entry)
+        await restored.async_start()
+        self.assertIsNone(restored.data["gas_total"])
+        self.assertEqual(restored.data["gas_consumption_total"], 10)
+        self.assertEqual(restored.gas.last_raw, 1010)
+        await restored.async_stop()
+
+    async def test_manual_reading_only_changes_on_user_input(self):
+        self.coordinator._update_raw_gas(1000)
+        await self.coordinator.async_calibrate_gas(123456)
+        self.assertEqual(self.coordinator.data["gas_total"], 123456)
+        for raw in (1010, 1020, 1030):
+            self.coordinator._update_raw_gas(raw)
+        self.assertEqual(self.coordinator.data["gas_total"], 123456)
+        self.assertEqual(self.coordinator.data["gas_consumption_total"], 30)
+
+        await self.coordinator.async_calibrate_gas(124456)
+        self.assertEqual(self.coordinator.data["gas_total"], 124456)
+        self.assertEqual(self.coordinator.data["gas_consumption_total"], 30)
+        self.coordinator._update_raw_gas(1040)
+        self.assertEqual(self.coordinator.data["gas_total"], 124456)
+        self.assertEqual(self.coordinator.data["gas_consumption_total"], 40)
+
+    async def test_default_tiered_cost_breakdown(self):
+        billing = sys.modules[f"{PACKAGE}.billing"]
+        r1 = billing.calculate_cost_for_options(360_000, {})
+        self.assertEqual(r1["tier"], 1)
+        self.assertAlmostEqual(r1["cost"], 360 * 3.1, places=2)
+        r2 = billing.calculate_cost_for_options(1_080_000, {})
+        self.assertEqual(r2["tier"], 2)
+        self.assertAlmostEqual(r2["cost"], 360 * 3.1 + 720 * 3.25, places=2)
+        self.assertAlmostEqual(r2["tier2_usage_m3"], 720.0, places=3)
+        r3 = billing.calculate_cost_for_options(1_081_000, {})
+        self.assertEqual(r3["tier"], 3)
+        self.assertAlmostEqual(
+            r3["cost"], 360 * 3.1 + 720 * 3.25 + 1 * 3.95, places=2
+        )
+        self.assertAlmostEqual(r3["tier3_usage_m3"], 1.0, places=3)
+
+    async def test_custom_tariff_options_and_invalid_fallback(self):
+        billing = sys.modules[f"{PACKAGE}.billing"]
+        custom = {
+            "tier1_limit_m3": 100,
+            "tier2_limit_m3": 200,
+            "tier1_price": 2.0,
+            "tier2_price": 3.0,
+            "tier3_price": 4.0,
+        }
+        result = billing.calculate_cost_for_options(150_000, custom)
+        self.assertEqual(result["tier"], 2)
+        self.assertAlmostEqual(result["cost"], 100 * 2.0 + 50 * 3.0, places=2)
+
+        invalid = dict(custom, tier1_limit_m3=300, tier2_limit_m3=200)
+        tariff = billing.resolve_tariff_options(invalid)
+        self.assertEqual(tariff["tier1_limit_m3"], 360.0)
+        self.assertEqual(tariff["tier2_limit_m3"], 1080.0)
+        fallback = billing.resolve_tariff_options(
+            {"tier1_price": "bad", "tier2_price": -1}
+        )
+        self.assertEqual(fallback["tier1_price"], 3.1)
+        self.assertEqual(fallback["tier2_price"], 3.25)
+
+    async def test_coordinator_and_cost_sensor_use_tariff_options(self):
+        self.entry.options.update(
+            {
+                "tier1_limit_m3": 100,
+                "tier2_limit_m3": 200,
+                "tier1_price": 2.0,
+                "tier2_price": 3.0,
+                "tier3_price": 4.0,
+            }
+        )
+        self.coordinator.gas.consumption = 150_000
+        self.coordinator._sync_gas_data()
+        self.assertAlmostEqual(self.coordinator.data["gas_cost"], 350.0, places=2)
+        self.assertEqual(self.coordinator.data["gas_tier"], 2)
+
+        _load(f"{PACKAGE}.entity", REPO / "custom_components/ch592_ota/entity.py")
+        module = _load(
+            f"{PACKAGE}.sensor", REPO / "custom_components/ch592_ota/sensor.py"
+        )
+        sensor = module.Ch592GasCostSensor(self.coordinator, self.entry)
+        self.assertTrue(sensor._attr_unique_id.endswith("_gas_cost"))
+        self.assertEqual(sensor._attr_name, "燃气费用估算")
+        self.assertEqual(sensor.native_value, 350.0)
+        attrs = sensor.extra_state_attributes
+        self.assertEqual(attrs["tier"], 2)
+        self.assertEqual(attrs["consumption_m3"], 150.0)
+        self.assertEqual(attrs["tier1_usage_m3"], 100.0)
+        self.assertEqual(attrs["tier2_usage_m3"], 50.0)
+        self.assertEqual(attrs["tier1_cost"], 200.0)
+        self.assertEqual(attrs["tier2_cost"], 150.0)
+        self.assertEqual(attrs["price1"], 2.0)
 
 
 if __name__ == "__main__":

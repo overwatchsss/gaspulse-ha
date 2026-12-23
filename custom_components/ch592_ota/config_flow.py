@@ -14,13 +14,30 @@ from .const import (
     CONF_AUTO_INSTALL,
     CONF_FIRMWARE,
     CONF_MANIFEST,
+    CONF_TIER1_LIMIT,
+    CONF_TIER1_PRICE,
+    CONF_TIER2_LIMIT,
+    CONF_TIER2_PRICE,
+    CONF_TIER3_PRICE,
     DEFAULT_AUTO_INSTALL,
     DEFAULT_DEVICE_NAME,
     DEFAULT_FIRMWARE,
+    DEFAULT_TIER1_LIMIT_M3,
+    DEFAULT_TIER1_PRICE,
+    DEFAULT_TIER2_LIMIT_M3,
+    DEFAULT_TIER2_PRICE,
+    DEFAULT_TIER3_PRICE,
     DOMAIN,
 )
 
 MAC_RE = re.compile(r"^([0-9A-F]{2}:){5}[0-9A-F]{2}$")
+
+
+def _float_option(options, key: str, default: float) -> float:
+    try:
+        return float(options.get(key, default))
+    except (TypeError, ValueError):
+        return float(default)
 
 
 class Ch592OtaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -66,32 +83,72 @@ class Ch592OtaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class Ch592OtaOptionsFlow(config_entries.OptionsFlow):
-    """Allow the firmware path to be changed later."""
+    """Allow firmware source and tiered tariff settings to be changed."""
 
     async def async_step_init(self, user_input=None):
+        errors: dict[str, str] = {}
         if user_input is not None:
-            return self.async_create_entry(data=user_input)
+            try:
+                tier1 = float(user_input[CONF_TIER1_LIMIT])
+                tier2 = float(user_input[CONF_TIER2_LIMIT])
+                if tier1 < 0 or tier2 < 0 or tier2 < tier1:
+                    raise ValueError("invalid tier limits")
+                for key in (CONF_TIER1_PRICE, CONF_TIER2_PRICE, CONF_TIER3_PRICE):
+                    if float(user_input[key]) < 0:
+                        raise ValueError("negative price")
+            except (KeyError, TypeError, ValueError):
+                errors["base"] = "invalid_tariff"
+            else:
+                return self.async_create_entry(data=user_input)
 
+        current = user_input or self.config_entry.options
         return self.async_show_form(
             step_id="init",
+            errors=errors,
             data_schema=vol.Schema(
                 {
                     vol.Optional(
                         CONF_FIRMWARE,
-                        default=self.config_entry.options.get(
-                            CONF_FIRMWARE, DEFAULT_FIRMWARE
-                        ),
+                        default=current.get(CONF_FIRMWARE, DEFAULT_FIRMWARE),
                     ): str,
                     vol.Optional(
                         CONF_MANIFEST,
-                        default=self.config_entry.options.get(CONF_MANIFEST, ""),
+                        default=current.get(CONF_MANIFEST, ""),
                     ): str,
                     vol.Optional(
                         CONF_AUTO_INSTALL,
-                        default=self.config_entry.options.get(
-                            CONF_AUTO_INSTALL, DEFAULT_AUTO_INSTALL
-                        ),
+                        default=current.get(CONF_AUTO_INSTALL, DEFAULT_AUTO_INSTALL),
                     ): bool,
+                    vol.Optional(
+                        CONF_TIER1_LIMIT,
+                        default=_float_option(
+                            current, CONF_TIER1_LIMIT, DEFAULT_TIER1_LIMIT_M3
+                        ),
+                    ): vol.All(vol.Coerce(float), vol.Range(min=0)),
+                    vol.Optional(
+                        CONF_TIER2_LIMIT,
+                        default=_float_option(
+                            current, CONF_TIER2_LIMIT, DEFAULT_TIER2_LIMIT_M3
+                        ),
+                    ): vol.All(vol.Coerce(float), vol.Range(min=0)),
+                    vol.Optional(
+                        CONF_TIER1_PRICE,
+                        default=_float_option(
+                            current, CONF_TIER1_PRICE, DEFAULT_TIER1_PRICE
+                        ),
+                    ): vol.All(vol.Coerce(float), vol.Range(min=0)),
+                    vol.Optional(
+                        CONF_TIER2_PRICE,
+                        default=_float_option(
+                            current, CONF_TIER2_PRICE, DEFAULT_TIER2_PRICE
+                        ),
+                    ): vol.All(vol.Coerce(float), vol.Range(min=0)),
+                    vol.Optional(
+                        CONF_TIER3_PRICE,
+                        default=_float_option(
+                            current, CONF_TIER3_PRICE, DEFAULT_TIER3_PRICE
+                        ),
+                    ): vol.All(vol.Coerce(float), vol.Range(min=0)),
                 }
             ),
         )

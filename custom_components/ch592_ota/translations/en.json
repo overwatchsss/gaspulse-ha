@@ -25,9 +25,17 @@
         "data": {
           "firmware": "Firmware path (under /config)",
           "manifest_url": "GasPulse firmware manifest URL (empty or built-in = managed old/new mirror fallback; custom URLs stay unchanged)",
-          "auto_install_on_ota_mode": "Install automatically when the device enters OTA mode"
+          "auto_install_on_ota_mode": "Install automatically when the device enters OTA mode",
+          "tier1_limit_m3": "Tier 1 usage limit (m³, default 360)",
+          "tier2_limit_m3": "Tier 2 usage limit (m³, default 1080)",
+          "tier1_price": "Tier 1 price (CNY/m³, default 3.1)",
+          "tier2_price": "Tier 2 price (CNY/m³, default 3.25)",
+          "tier3_price": "Tier 3 price (CNY/m³, default 3.95)"
         }
       }
+    },
+    "error": {
+      "invalid_tariff": "Tier limits must satisfy 0 ≤ tier 1 ≤ tier 2 and prices must not be negative"
     }
   }
 }

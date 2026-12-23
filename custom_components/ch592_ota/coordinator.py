@@ -33,6 +33,7 @@ from .ble_ota import (
     async_set_counting,
     async_set_threshold,
 )
+from .billing import calculate_cost_for_options
 from .bthome import has_bthome_data, parse_bthome_fields
 from .const import (
     CMD_IAP_CLEAR_COUNTER,
@@ -191,7 +192,7 @@ class Ch592OtaCoordinator:
             self._counter_store_task.cancel()
             await asyncio.gather(self._counter_store_task, return_exceptions=True)
         self._counter_store_task = None
-        if self.gas.calibrated:
+        if self.gas.has_state:
             await self._gas_store.async_save(self.gas.to_dict())
         if self._unregister_bt is not None:
             self._unregister_bt()
@@ -393,6 +394,9 @@ class Ch592OtaCoordinator:
                 raise HomeAssistantError("另一项设备操作正在进行，请完成或取消后再试")
 
     def _sync_gas_data(self) -> None:
+        billing = calculate_cost_for_options(
+            self.gas.consumption, self.entry.options
+        )
         self.data.update(
             gas_total=self.gas.total,
             gas_consumption_total=self.gas.consumption,
@@ -402,6 +406,19 @@ class Ch592OtaCoordinator:
             gas_reset_detected=self.gas.reset_detected,
             gas_calibrated_at=self.gas.calibrated_at,
             gas_accepted_raw=self.gas.last_raw,
+            gas_cost=billing["cost"],
+            gas_tier=billing["tier"],
+            gas_tier1_usage_m3=billing["tier1_usage_m3"],
+            gas_tier2_usage_m3=billing["tier2_usage_m3"],
+            gas_tier3_usage_m3=billing["tier3_usage_m3"],
+            gas_tier1_cost=billing["tier1_cost"],
+            gas_tier2_cost=billing["tier2_cost"],
+            gas_tier3_cost=billing["tier3_cost"],
+            gas_tier1_limit_m3=billing["tier1_limit_m3"],
+            gas_tier2_limit_m3=billing["tier2_limit_m3"],
+            gas_price1=billing["price1"],
+            gas_price2=billing["price2"],
+            gas_price3=billing["price3"],
         )
 
     def _update_raw_gas(self, raw: int) -> None:
@@ -426,7 +443,7 @@ class Ch592OtaCoordinator:
         self._schedule_gas_store()
 
     def _schedule_gas_store(self) -> None:
-        if self._stopped or not self.gas.calibrated:
+        if self._stopped or not self.gas.has_state:
             return
         if self._gas_store_task is None or self._gas_store_task.done():
             self._gas_store_task = self.hass.async_create_task(
@@ -463,8 +480,9 @@ class Ch592OtaCoordinator:
     async def async_reset_consumption(self) -> dict[str, object]:
         """Clear the cumulative consumption statistic (HA-only, no BLE).
 
-        Calibration (offset/total/last_raw) is preserved, so gas_total stays
-        unchanged and future pulses keep accumulating from zero consumption.
+        The manual meter reading (total/offset) and raw baseline are
+        preserved, so gas_total stays unchanged and future raw deltas keep
+        accumulating from zero consumption.
         """
         if self._stopped:
             raise HomeAssistantError("设备配置已卸载")

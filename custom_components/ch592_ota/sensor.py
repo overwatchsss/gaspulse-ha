@@ -32,6 +32,7 @@ async def async_setup_entry(
             Ch592RawGasCounterSensor(coordinator, entry),
             Ch592GasTotalSensor(coordinator, entry),
             Ch592GasConsumptionSensor(coordinator, entry),
+            Ch592GasCostSensor(coordinator, entry),
         ]
     )
 
@@ -208,9 +209,15 @@ class Ch592RawGasCounterSensor(Ch592GasSensor):
 
 
 class Ch592GasTotalSensor(Ch592GasSensor):
-    _attr_name = "燃气表读数"
+    """Manually entered mechanical meter reading.
+
+    It only changes when the user writes a new reading through the number
+    entity / set_gas service; device raw counter pulses never modify it.
+    """
+
+    _attr_name = "机械表实际读数"
     _attr_icon = "mdi:gas-cylinder"
-    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    _attr_state_class = SensorStateClass.TOTAL
     _data_key = "gas_total"
 
     def __init__(self, coordinator, entry) -> None:
@@ -232,6 +239,7 @@ class Ch592GasTotalSensor(Ch592GasSensor):
             "wrap_count": self.coordinator.data.get("gas_wraps"),
             "calibrated_at": self.coordinator.data.get("gas_calibrated_at"),
             "raw_reset_detected": self.coordinator.data.get("gas_reset_detected"),
+            "manual": True,
         }
 
 
@@ -243,4 +251,50 @@ class Ch592GasConsumptionSensor(Ch592GasSensor):
 
     def __init__(self, coordinator, entry) -> None:
         super().__init__(coordinator, entry, "gas_consumption_total")
+
+
+class Ch592GasCostSensor(Ch592OtaEntity):
+    """Estimated gas cost from progressive tiered pricing."""
+
+    _attr_name = "燃气费用估算"
+    _attr_icon = "mdi:currency-cny"
+    _attr_native_unit_of_measurement = "元"
+    _attr_state_class = SensorStateClass.TOTAL
+    _attr_suggested_display_precision = 2
+
+    def __init__(self, coordinator, entry) -> None:
+        super().__init__(coordinator, entry)
+        self._attr_unique_id = f"{self._address}_gas_cost"
+
+    @property
+    def native_value(self) -> float | None:
+        value = self.coordinator.data.get("gas_cost")
+        return round(float(value), 2) if value is not None else None  # type: ignore[arg-type]
+
+    @property
+    def available(self) -> bool:
+        return self.coordinator.data.get("gas_cost") is not None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, object]:
+        data = self.coordinator.data
+        return {
+            "tier": data.get("gas_tier"),
+            "consumption_m3": (
+                round(int(data["gas_consumption_total"]) / 1000, 3)
+                if data.get("gas_consumption_total") is not None
+                else None
+            ),
+            "tier1_limit_m3": data.get("gas_tier1_limit_m3"),
+            "tier2_limit_m3": data.get("gas_tier2_limit_m3"),
+            "price1": data.get("gas_price1"),
+            "price2": data.get("gas_price2"),
+            "price3": data.get("gas_price3"),
+            "tier1_usage_m3": data.get("gas_tier1_usage_m3"),
+            "tier2_usage_m3": data.get("gas_tier2_usage_m3"),
+            "tier3_usage_m3": data.get("gas_tier3_usage_m3"),
+            "tier1_cost": data.get("gas_tier1_cost"),
+            "tier2_cost": data.get("gas_tier2_cost"),
+            "tier3_cost": data.get("gas_tier3_cost"),
+        }
 

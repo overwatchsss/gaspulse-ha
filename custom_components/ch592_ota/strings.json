@@ -25,9 +25,17 @@
         "data": {
           "firmware": "Firmware path (under /config)",
           "manifest_url": "GasPulse firmware manifest URL (empty or built-in = managed old/new mirror fallback; custom URLs stay unchanged)",
-          "auto_install_on_ota_mode": "Install automatically when the device enters OTA mode"
+          "auto_install_on_ota_mode": "Install automatically when the device enters OTA mode",
+          "tier1_limit_m3": "第一档用气量上限（m³，默认 360）",
+          "tier2_limit_m3": "第二档用气量上限（m³，默认 1080）",
+          "tier1_price": "第一档单价（元/m³，默认 3.1）",
+          "tier2_price": "第二档单价（元/m³，默认 3.25）",
+          "tier3_price": "第三档单价（元/m³，默认 3.95）"
         }
       }
+    },
+    "error": {
+      "invalid_tariff": "阶梯用量必须满足 0 ≤ 第一档上限 ≤ 第二档上限，单价不能为负"
     }
   }
 }

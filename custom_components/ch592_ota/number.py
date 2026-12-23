@@ -31,10 +31,10 @@ async def async_setup_entry(
 
 
 class Ch592GasTargetNumber(NumberEntity):
-    """Mechanical meter reading used to calculate the HA offset."""
+    """Manual mechanical meter reading; never changed by device pulses."""
 
     _attr_has_entity_name = True
-    _attr_name = "机械表实际读数（输入后自动校准）"
+    _attr_name = "机械表实际读数（手动输入）"
     _attr_icon = "mdi:counter"
     _attr_entity_category = EntityCategory.CONFIG
     _attr_native_min_value = 0
@@ -83,7 +83,7 @@ class Ch592GasTargetNumber(NumberEntity):
             "device_value_m3": round(int(gas) / 1000, 3) if gas is not None else None,  # type: ignore[arg-type]
             "pending_value_m3": round(int(pending) / 1000, 3) if pending is not None else None,  # type: ignore[arg-type]
             "last_result": self.coordinator.data.get("gas_result"),
-            "操作说明": "输入机械表完整读数，按回车或点击输入框外即校准；无需按B，不修改设备原始计数",
+            "操作说明": "输入查表看到的机械表读数并保存；仅更新机械表实际读数，不随设备原始计数变化；无需按B，不修改设备",
         }
 
 

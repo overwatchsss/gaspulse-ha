@@ -25,9 +25,17 @@
         "data": {
           "firmware": "固件路径（位于 /config 下）",
           "manifest_url": "GasPulse 固件清单 URL（留空或项目内置地址 = 新旧镜像自动回退；其他自定义地址保持不变）",
-          "auto_install_on_ota_mode": "设备进入 OTA 模式时自动升级（长按 B 即可）"
+          "auto_install_on_ota_mode": "设备进入 OTA 模式时自动升级（长按 B 即可）",
+          "tier1_limit_m3": "第一档用气量上限（m³，默认 360）",
+          "tier2_limit_m3": "第二档用气量上限（m³，默认 1080）",
+          "tier1_price": "第一档单价（元/m³，默认 3.1）",
+          "tier2_price": "第二档单价（元/m³，默认 3.25）",
+          "tier3_price": "第三档单价（元/m³，默认 3.95）"
         }
       }
+    },
+    "error": {
+      "invalid_tariff": "阶梯用量必须满足 0 ≤ 第一档上限 ≤ 第二档上限，单价不能为负"
     }
   }
 }
