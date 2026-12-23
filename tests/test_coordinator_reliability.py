@@ -485,6 +485,7 @@ class CoordinatorReliabilityTests(unittest.IsolatedAsyncioTestCase):
             (sensor.Ch592GasTotalSensor, "机械表实际读数"),
             (sensor.Ch592GasConsumptionSensor, "累计用气量（统计）"),
             (sensor.Ch592GasCostSensor, "燃气费用估算"),
+            (sensor.Ch592CumulativeGasConsumptionSensor, "累计燃气消耗量"),
             (sensor.Ch592CurrentThresholdSensor, "当前采样阈值（P/N按键调整）"),
             (binary.Ch592OtaModeSensor, "OTA模式"),
             (update.Ch592FirmwareUpdateEntity, "固件更新"),
@@ -1872,6 +1873,69 @@ class PeriodAndDecrementTests(unittest.IsolatedAsyncioTestCase):
             await button.async_press()
         self.assertEqual(calls, ["decrement"])
         self.assertEqual(button.extra_state_attributes["last_result"], None)
+
+
+class CumulativeConsumptionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.hass = FakeHass()
+        self.entry = types.SimpleNamespace(
+            data={"address": "AA:BB:CC:DD:EE:FF"}, options={}, entry_id="test-entry"
+        )
+        self.coordinator = Ch592OtaCoordinator(self.hass, self.entry)
+        FakeStore.saved.clear()
+
+    async def test_cumulative_is_manual_reading_plus_raw_counter(self):
+        self.assertIsNone(self.coordinator.data.get("gas_cumulative_consumption"))
+        self.coordinator._update_raw_gas(1000)
+        self.assertEqual(self.coordinator.data["gas_cumulative_consumption"], 1000)
+        await self.coordinator.async_calibrate_gas(5000)
+        self.assertEqual(self.coordinator.data["gas_total"], 5000)
+        self.assertEqual(self.coordinator.data["gas_cumulative_consumption"], 6000)
+
+        self.coordinator._update_raw_gas(1010)
+        self.assertEqual(self.coordinator.data["gas_cumulative_consumption"], 6010)
+        # Changing the manual reading updates the sum but not consumption.
+        await self.coordinator.async_calibrate_gas(5500)
+        self.assertEqual(self.coordinator.data["gas_cumulative_consumption"], 6510)
+        self.assertEqual(self.coordinator.data["gas_consumption_total"], 10)
+
+    async def test_cumulative_entity_value_and_attributes(self):
+        self.coordinator.data["gas_value"] = 1000
+        await self.coordinator.async_calibrate_gas(5000)
+        self.coordinator._update_raw_gas(1010)
+        _load(f"{PACKAGE}.entity", REPO / "custom_components/ch592_ota/entity.py")
+        module = _load(
+            f"{PACKAGE}.sensor", REPO / "custom_components/ch592_ota/sensor.py"
+        )
+        sensor = module.Ch592CumulativeGasConsumptionSensor(
+            self.coordinator, self.entry
+        )
+        self.assertTrue(sensor._attr_unique_id.endswith("_cumulative_gas_consumption"))
+        self.assertEqual(sensor._attr_name, "累计燃气消耗量")
+        self.assertEqual(sensor.native_value, 6.01)
+        self.assertEqual(
+            sensor.extra_state_attributes,
+            {"manual_reading_m3": 5.0, "raw_counter_m3": 1.01},
+        )
+
+    async def test_decrement_counter_also_reduces_cumulative_entity(self):
+        self.coordinator.data["firmware_version"] = "1.8.0"
+        self.coordinator.data["gas_value"] = 1000
+        await self.coordinator.async_calibrate_gas(5000)
+        self.coordinator._update_raw_gas(1010)
+        self.assertEqual(self.coordinator.data["gas_cumulative_consumption"], 6010)
+
+        async def normal_decrement(hass, address):
+            return 0x00
+
+        with patch.object(
+            coordinator_module, "async_normal_decrement_counter", normal_decrement
+        ):
+            await self.coordinator.async_decrement_counter()
+
+        self.assertEqual(self.coordinator.data["gas_value"], 1000)
+        self.assertEqual(self.coordinator.data["gas_cumulative_consumption"], 6000)
+        self.assertEqual(self.coordinator.data["gas_total"], 5000)
 
 
 if __name__ == "__main__":

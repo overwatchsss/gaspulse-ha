@@ -449,6 +449,14 @@ class Ch592OtaCoordinator:
         cost = float(billing["cost"])
         daily_cost = round(max(0.0, cost - self._day_start_cost), 2)
         monthly_cost = round(max(0.0, cost - self._month_start_cost), 2)
+        raw_value = self.data.get("gas_value")
+        manual_total = self.gas.total
+        cumulative = (
+            None
+            if raw_value is None and manual_total is None
+            else (int(manual_total) if manual_total is not None else 0)
+            + (int(raw_value) if raw_value is not None else 0)
+        )
         self.data.update(
             gas_total=self.gas.total,
             gas_consumption_total=self.gas.consumption,
@@ -480,6 +488,7 @@ class Ch592OtaCoordinator:
             daily_cost=daily_cost,
             monthly_consumption_total=self._month_consumption,
             monthly_cost=monthly_cost,
+            gas_cumulative_consumption=cumulative,
         )
 
     def _update_raw_gas(self, raw: int) -> None:

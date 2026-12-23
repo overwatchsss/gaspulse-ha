@@ -33,6 +33,7 @@ async def async_setup_entry(
             Ch592GasTotalSensor(coordinator, entry),
             Ch592GasConsumptionSensor(coordinator, entry),
             Ch592GasCostSensor(coordinator, entry),
+            Ch592CumulativeGasConsumptionSensor(coordinator, entry),
             Ch592DailyGasConsumptionSensor(coordinator, entry),
             Ch592DailyGasCostSensor(coordinator, entry),
             Ch592MonthlyGasConsumptionSensor(coordinator, entry),
@@ -300,6 +301,33 @@ class Ch592GasCostSensor(Ch592OtaEntity):
             "tier1_cost": data.get("gas_tier1_cost"),
             "tier2_cost": data.get("gas_tier2_cost"),
             "tier3_cost": data.get("gas_tier3_cost"),
+        }
+
+
+class Ch592CumulativeGasConsumptionSensor(Ch592GasSensor):
+    """Manual mechanical reading plus the current device raw counter."""
+
+    _attr_name = "累计燃气消耗量"
+    _attr_icon = "mdi:gas-cylinder"
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    _data_key = "gas_cumulative_consumption"
+
+    def __init__(self, coordinator, entry) -> None:
+        super().__init__(coordinator, entry, "cumulative_gas_consumption")
+
+    @property
+    def available(self) -> bool:
+        return self.coordinator.data.get(self._data_key) is not None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, object]:
+        def m3(value):
+            return round(int(value) / 1000, 3) if value is not None else None
+
+        data = self.coordinator.data
+        return {
+            "manual_reading_m3": m3(data.get("gas_total")),
+            "raw_counter_m3": m3(data.get("gas_value")),
         }
 
 
