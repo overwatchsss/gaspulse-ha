@@ -335,12 +335,10 @@ class RemoteOtaBleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.preconnect_clear_calls, 0)
         self.assertEqual(fake.writes[0][0].handle, 16)
 
-    async def test_wake_fallback_rejects_failed_remote_clear(self):
+    async def test_wake_connected_clear_failure_keeps_connection(self):
         normal_char = types.SimpleNamespace(uuid=const.OTA_CHAR_UUID, handle=16)
-        ota_char = types.SimpleNamespace(uuid=const.OTA_CHAR_UUID, handle=52)
         normal_services = [types.SimpleNamespace(characteristics=[normal_char])]
-        ota_services = [types.SimpleNamespace(characteristics=[ota_char])]
-        backend = FakeEsphomeBackend(normal_services, ota_services)
+        backend = FakeEsphomeBackend(normal_services, normal_services)
         backend.clear_result = False
         fake = FakeHaWrapperClient(backend, expected_handle=16)
 
@@ -348,11 +346,14 @@ class RemoteOtaBleTests(unittest.IsolatedAsyncioTestCase):
             patch.object(ble_ota, "async_ble_device_from_address", return_value=object()),
             patch.object(ble_ota, "BleakClient", return_value=fake),
         ):
-            with self.assertRaisesRegex(ble_ota.OtaError, "缓存"):
-                await ble_ota.async_request_ota(object(), "AA:BB:CC:DD:EE:FF")
+            await ble_ota.async_request_ota(object(), "AA:BB:CC:DD:EE:FF")
 
         self.assertEqual(len(fake.connect_calls), 1)
-        self.assertEqual(fake.writes, [])
+        self.assertEqual(backend.clear_calls, 1)
+        self.assertIn(
+            bytes.fromhex("8800A55A4F54"), [write[1] for write in fake.writes]
+        )
+        self.assertTrue(all(write[0].handle == 16 for write in fake.writes))
 
     async def test_wake_preclears_all_esphome_proxies_and_connects_once(self):
         normal_char = types.SimpleNamespace(uuid=const.OTA_CHAR_UUID, handle=16)
@@ -387,7 +388,7 @@ class RemoteOtaBleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(other_api.calls), 1)
         self.assertEqual(fake.writes[0][0].handle, 16)
 
-    async def test_wake_proxy_clear_failure_prevents_connection(self):
+    async def test_wake_proxy_clear_failure_still_connects(self):
         normal_char = types.SimpleNamespace(uuid=const.OTA_CHAR_UUID, handle=16)
         normal_services = [types.SimpleNamespace(characteristics=[normal_char])]
         backend = FakeEsphomeBackend(normal_services, normal_services)
@@ -405,11 +406,39 @@ class RemoteOtaBleTests(unittest.IsolatedAsyncioTestCase):
                 create=True,
             ),
         ):
-            with self.assertRaisesRegex(ble_ota.OtaError, "proxy-a"):
-                await ble_ota.async_request_ota(object(), "AA:BB:CC:DD:EE:FF")
+            await ble_ota.async_request_ota(object(), "AA:BB:CC:DD:EE:FF")
 
-        self.assertEqual(fake.connect_calls, [])
-        self.assertEqual(fake.writes, [])
+        self.assertEqual(len(fake.connect_calls), 1)
+        self.assertEqual(len(api.calls), 1)
+        self.assertEqual(fake.writes[0][0].handle, 16)
+
+    async def test_wake_preconnect_proxy_clear_timeout_still_connects(self):
+        normal_char = types.SimpleNamespace(uuid=const.OTA_CHAR_UUID, handle=16)
+        normal_services = [types.SimpleNamespace(characteristics=[normal_char])]
+        backend = FakeEsphomeBackend(normal_services, normal_services)
+        path, _cache, api = _esphome_path(backend, "proxy-a")
+        api.gate = asyncio.Event()
+        fake = FakeHaWrapperClient(backend, expected_handle=16)
+
+        with (
+            patch.object(ble_ota, "async_ble_device_from_address", return_value=object()),
+            patch.object(ble_ota, "BleakClient", return_value=fake),
+            patch.object(ble_ota, "NORMAL_CACHE_CLEAR_TIMEOUT", 0.02),
+            patch.object(
+                ble_ota,
+                "async_scanner_devices_by_address",
+                return_value=[path],
+                create=True,
+            ),
+        ):
+            await asyncio.wait_for(
+                ble_ota.async_request_ota(object(), "AA:BB:CC:DD:EE:FF"),
+                timeout=0.5,
+            )
+
+        self.assertEqual(len(fake.connect_calls), 1)
+        self.assertEqual(len(api.calls), 1)
+        self.assertEqual(fake.writes[0][0].handle, 16)
 
     async def test_wake_preconnect_proxy_clear_timeout_is_bounded(self):
         normal_char = types.SimpleNamespace(uuid=const.OTA_CHAR_UUID, handle=16)
@@ -550,13 +579,12 @@ class RemoteOtaBleTests(unittest.IsolatedAsyncioTestCase):
             patch.object(ble_ota, "async_ble_device_from_address", return_value=object()),
             patch.object(ble_ota, "BleakClient", return_value=fake),
         ):
-            with self.assertRaises(ble_ota.OtaError):
-                await asyncio.wait_for(
-                    ble_ota.async_request_ota(
-                        object(), "AA:BB:CC:DD:EE:FF", timeout=0.02
-                    ),
-                    timeout=0.1,
-                )
+            await asyncio.wait_for(
+                ble_ota.async_request_ota(
+                    object(), "AA:BB:CC:DD:EE:FF", timeout=0.02
+                ),
+                timeout=0.1,
+            )
 
         self.assertEqual(backend.clear_calls, 1)
 

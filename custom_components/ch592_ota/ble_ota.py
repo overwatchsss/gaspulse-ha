@@ -78,6 +78,11 @@ _LOGGER = logging.getLogger(__name__)
 # between advertisements. This does not affect the 30 s upload connection.
 REMOTE_OTA_CONNECT_TIMEOUT = 65.0
 
+# In normal mode the proxy-side GATT cache clear makes the ESP32 proxy
+# connect to the device first, which competes with the same 300 ms window.
+# Spend at most this long on it and continue even when it fails.
+NORMAL_CACHE_CLEAR_TIMEOUT = 5.0
+
 ProgressCallback = Callable[[int, str, int, int], None]
 FAST_CRC32_PROTOCOL = 8
 
@@ -145,9 +150,19 @@ def _find_ota_char(client: BleakClient):
 
 
 async def _async_clear_esphome_caches(
-    hass: HomeAssistant, address: str, deadline: float
+    hass: HomeAssistant,
+    address: str,
+    deadline: float,
+    *,
+    best_effort: bool = False,
 ) -> set[int]:
-    """Clear every visible ESPHome path before its first connection."""
+    """Clear every visible ESPHome path before its first connection.
+
+    Host caches are always cleared synchronously. The proxy-side RPC needs the
+    ESP32 proxy to connect to the device first; with ``best_effort`` it is
+    bounded to NORMAL_CACHE_CLEAR_TIMEOUT in total and any failure is logged
+    and ignored instead of aborting the normal-mode command.
+    """
     loop = asyncio.get_running_loop()
     address_as_int = int(address.replace(":", ""), 16)
     cleared_caches: set[int] = set()
@@ -187,10 +202,17 @@ async def _async_clear_esphome_caches(
         if feature_flags & BluetoothProxyFeature.CACHE_CLEARING:
             remote_clears.append((connector.source, clear_remote))
 
+    clear_deadline = deadline
+    if best_effort:
+        clear_deadline = min(deadline, loop.time() + NORMAL_CACHE_CLEAR_TIMEOUT)
+
     for source, clear_remote in remote_clears:
-        remaining = deadline - loop.time()
+        remaining = clear_deadline - loop.time()
         if remaining <= 0:
-            raise OtaError(f"清理 {source} 的 GATT 缓存超时")
+            if not best_effort:
+                raise OtaError(f"清理 {source} 的 GATT 缓存超时")
+            _LOGGER.debug("普通模式代理清缓存时间已用完，跳过: %s", source)
+            break
         try:
             response = await asyncio.wait_for(
                 clear_remote(address_as_int, timeout=min(30.0, remaining)),
@@ -199,15 +221,27 @@ async def _async_clear_esphome_caches(
         except asyncio.CancelledError:
             raise
         except TimeoutError as err:
-            raise OtaError(f"清理 {source} 的 GATT 缓存超时") from err
+            if not best_effort:
+                raise OtaError(f"清理 {source} 的 GATT 缓存超时") from err
+            _LOGGER.debug("普通模式忽略代理清缓存超时: %s", source)
+            continue
         except Exception as err:  # aioesphomeapi has several transport errors
-            detail = str(err) or type(err).__name__
-            raise OtaError(f"清理 {source} 的 GATT 缓存失败: {detail}") from err
-        if not response.success:
-            raise OtaError(
-                f"清理 {source} 的 GATT 缓存失败: "
-                f"{getattr(response, 'error', '未知错误')}"
+            if not best_effort:
+                detail = str(err) or type(err).__name__
+                raise OtaError(f"清理 {source} 的 GATT 缓存失败: {detail}") from err
+            _LOGGER.debug(
+                "普通模式忽略代理清缓存失败 (%s): %s",
+                source,
+                str(err) or type(err).__name__,
             )
+            continue
+        if not response.success:
+            detail = getattr(response, "error", "未知错误")
+            if not best_effort:
+                raise OtaError(
+                    f"清理 {source} 的 GATT 缓存失败: {detail}"
+                )
+            _LOGGER.debug("普通模式忽略代理清缓存失败 (%s): %s", source, detail)
 
     return cleared_caches
 
@@ -712,6 +746,33 @@ async def _async_clear_connected_service_cache(
             raise
 
 
+async def _async_try_clear_connected_cache(
+    client: BleakClient, deadline: float
+) -> bool:
+    """Best-effort GATT cache clear after a normal-mode connection.
+
+    Returns True when the cache was cleared and the caller should reconnect
+    with fresh handles; returns False when the clear failed or timed out, in
+    which case the existing connection is kept and reused as-is.
+    """
+    timeout = min(
+        NORMAL_CACHE_CLEAR_TIMEOUT, deadline - asyncio.get_running_loop().time()
+    )
+    if timeout <= 0:
+        return False
+    try:
+        await _async_clear_connected_service_cache(client, timeout=timeout)
+    except asyncio.CancelledError:
+        raise
+    except (TimeoutError, BleakError, EOFError, OSError, OtaError) as err:
+        _LOGGER.debug(
+            "普通模式连接后清 GATT 缓存失败，沿用当前连接: %s",
+            str(err) or type(err).__name__,
+        )
+        return False
+    return True
+
+
 async def _disconnect_normal_client(client: BleakClient, deadline: float) -> None:
     """Disconnect without letting cleanup overrun the ordinary-wake deadline."""
     remaining = max(0.01, deadline - asyncio.get_running_loop().time())
@@ -748,7 +809,12 @@ async def _async_connect_normal(
     """Connect directly with a real per-call timeout and bounded transient retries."""
     loop = asyncio.get_running_loop()
     last_error: Exception | None = None
-    cleared_caches = await _async_clear_esphome_caches(hass, address, deadline)
+    # Proxy-side cache clearing is only a best-effort optimisation here: the
+    # normal window is 300 ms once a minute, so a slow proxy clear must never
+    # stop us from catching it.
+    cleared_caches = await _async_clear_esphome_caches(
+        hass, address, deadline, best_effort=True
+    )
     while True:
         remaining = deadline - loop.time()
         if remaining <= 0:
@@ -776,14 +842,14 @@ async def _async_connect_normal(
                 # HA selects the real ESPHome backend only after connect().
                 # Clear each selected proxy once, then reconnect without cache
                 # so normal/OTA mode switches cannot reuse stale numeric handles.
+                # The clear is bounded and best-effort: if it fails, keep this
+                # connection instead of aborting the command.
                 cache_key = _service_cache_identity(client)
                 if cache_key is not None and cache_key not in cleared_caches:
-                    await _async_clear_connected_service_cache(
-                        client, timeout=max(0.0, deadline - loop.time())
-                    )
-                    cleared_caches.add(cache_key)
-                    await _disconnect_before_reconnect(client, deadline)
-                    continue
+                    if await _async_try_clear_connected_cache(client, deadline):
+                        cleared_caches.add(cache_key)
+                        await _disconnect_before_reconnect(client, deadline)
+                        continue
                 return client
             except asyncio.CancelledError:
                 await _disconnect_normal_client(client, deadline)
